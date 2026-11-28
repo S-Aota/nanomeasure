@@ -1,13 +1,13 @@
 [package]
 name = "nanomeasure"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
 eframe = { version = "0.35.0", features = ["persistence"] }
 egui = "0.35.0"
-egui_extras = { version = "0.35.0", features = ["image"] }
+# egui_extras = { version = "0.35.0", features = ["image"] }
 image = "0.25.10"
 imageproc = "0.27.0"
 ab_glyph = "0.2"
