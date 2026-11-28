@@ -124,14 +124,14 @@ pub enum AngleMode {
     Free,
 }
 
-/// 新しい測長・複製した測長のグループの扱い（「新規測長」「複製」設定で共用）。
+/// 複製した測長のグループの扱い（「複製」設定）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupMode {
-    /// 測長ごとに新しいグループを作る。
+    /// 複製ごとに新しいグループを作る。
     #[default]
     NewGroup,
-    /// 前回（または複製元）のグループのまま。
+    /// 複製元のグループのまま。
     Keep,
 }
 
@@ -181,7 +181,6 @@ impl MeasureGroup {
 pub struct MeasurePreferences {
     pub angle: AngleMode,
     pub snap: bool,
-    pub new_measure: GroupMode,
     /// 複製（直線複製・Ctrl+ドラッグ）した測長の入れ先グループ。
     /// 既定は「そのまま」（複製元のグループ）。
     #[serde(default = "default_duplicate_mode")]
@@ -198,7 +197,6 @@ impl Default for MeasurePreferences {
         Self {
             angle: AngleMode::FourDir,
             snap: false,
-            new_measure: GroupMode::NewGroup,
             duplicate: GroupMode::Keep,
         }
     }
@@ -327,9 +325,15 @@ impl MeasureData {
         self.groups.iter().any(|g| g.id == gid)
     }
 
-    /// 新しい測定の入れ先グループ。None（new group）なら "group N" を
-    /// 生成してそちらを返す。アクティブグループが別の測定種類の場合は
-    /// 設定に関わらず新しいグループを作る（1 グループ 1 種類）。
+    /// 新しい測定の入れ先グループ。
+    ///
+    /// - 結果リストでグループが選ばれていれば、同じ種類のときはそのグループへ
+    ///   入れる（設定「新規測長: そのまま」相当の挙動。設定自体は廃止した）。
+    /// - "new group" が選ばれていれば測定ごとに "group N" を生成してそこへ入れ、
+    ///   結果リストの選択は "new group" のままにする（作成したグループは
+    ///   自動では選ばない）。
+    /// - 選ばれているグループが別の種類なら、1 グループ 1 種類の規則により
+    ///   新しいグループを作り、そちらを選ぶ（以後そのグループへ入る）。
     pub fn group_for_new_measurement(&mut self, kind: ToolKind) -> u64 {
         match self.active_group {
             Some(gid)
@@ -338,25 +342,25 @@ impl MeasureData {
             {
                 gid
             }
-            _ => {
-                let id = self.next_group_id();
-                let name = next_group_name(&self.groups);
-                self.groups.push(MeasureGroup {
-                    id,
-                    name,
-                    kind: Some(kind),
-                });
-                self.active_group = Some(id);
-                id
-            }
+            Some(_) => self.push_group(kind, true),
+            None => self.push_group(kind, false),
         }
     }
 
-    /// 「新規測長: グループを追加」なら次回用にチェックを new group へ戻す。
-    pub fn apply_new_measure_mode(&mut self) {
-        if self.prefs.new_measure == GroupMode::NewGroup {
-            self.active_group = None;
+    /// "group N" を末尾に作って id を返す。`select` が true なら結果リストの
+    /// 選択をそのグループへ移す。
+    fn push_group(&mut self, kind: ToolKind, select: bool) -> u64 {
+        let id = self.next_group_id();
+        let name = next_group_name(&self.groups);
+        self.groups.push(MeasureGroup {
+            id,
+            name,
+            kind: Some(kind),
+        });
+        if select {
+            self.active_group = Some(id);
         }
+        id
     }
 
     /// 複製した測長の入れ先グループ。「そのまま」なら複製元のグループ、
@@ -949,20 +953,23 @@ mod tests {
         );
     }
 
+    /// "new group" が選ばれていれば、測長ごとに新しいグループを作り、
+    /// 結果リストの選択は "new group" のまま（作成したグループは選ばない）。
+    /// グループが選ばれていれば、そのグループへ入れたまま選択も変えない。
     #[test]
-    fn new_group_auto_generates_and_apply_mode_resets() {
+    fn new_group_row_stays_active_and_creates_a_group_per_measurement() {
         let mut data = MeasureData::default();
+        assert_eq!(data.active_group, None, "初期状態は new group");
         let g1 = data.group_for_new_measurement(ToolKind::Distance);
         assert_eq!(data.groups.len(), 1);
         assert_eq!(data.groups[0].name, "group 1");
-        // NewGroup モード（デフォルト）: 測定後は new group に戻る。
-        data.apply_new_measure_mode();
-        assert_eq!(data.active_group, None);
+        assert_eq!(data.active_group, None, "作成したグループは選ばない");
         let g2 = data.group_for_new_measurement(ToolKind::Distance);
-        assert_ne!(g1, g2);
-        // Keep モードではそのまま。
-        data.prefs.new_measure = GroupMode::Keep;
-        data.apply_new_measure_mode();
+        assert_ne!(g1, g2, "測長ごとに新しいグループ");
+        assert_eq!(data.active_group, None);
+        // グループを選んであれば、そのグループへ入れたまま選択も変えない。
+        data.active_group = Some(g2);
+        assert_eq!(data.group_for_new_measurement(ToolKind::Distance), g2);
         assert_eq!(data.active_group, Some(g2));
     }
 
@@ -1009,9 +1016,9 @@ mod tests {
             fit1: fit,
             fit2: fit,
         });
-        // 2 つ目のグループを作って測長を追加。
-        data.prefs.new_measure = GroupMode::NewGroup;
-        data.apply_new_measure_mode();
+        // 2 つ目のグループを作って測長を追加（"new group" のままなので
+        // 次の測長は新しいグループへ入る）。
+        assert_eq!(data.active_group, None);
         let g2 = data.group_for_new_measurement(ToolKind::Distance);
         data.tools.push(MeasureTool::Distance {
             id: 3,
@@ -1027,7 +1034,8 @@ mod tests {
         assert_eq!(c.number(3), Some(3), "グループをまたいで通し番号");
     }
 
-    /// 旧形式のデータ（output_path 付き）でも未知キーとして無視され読めること。
+    /// 旧形式のデータ（`output_path` 付き。廃止した `new_measure` も含む）でも
+    /// 未知キーとして無視され読めること。
     #[test]
     fn measure_data_with_legacy_output_path_still_loads() {
         let json = r#"{
@@ -1239,11 +1247,13 @@ mod tests {
     fn group_kind_separates_measurement_types() {
         let mut data = MeasureData::default();
         let d1 = data.group_for_new_measurement(ToolKind::Distance);
-        // 同種なら同じグループへ。
+        // 選んだグループが同種なら同じグループへ。
+        data.active_group = Some(d1);
         assert_eq!(data.group_for_new_measurement(ToolKind::Distance), d1);
         // 別種なら設定に関わらず新グループ（active が切り替わる）。
         let a1 = data.group_for_new_measurement(ToolKind::Angle);
         assert_ne!(a1, d1);
+        assert_eq!(data.active_group, Some(a1), "別種では新しいグループを選ぶ");
         assert_eq!(
             data.groups.iter().find(|g| g.id == a1).unwrap().kind(),
             ToolKind::Angle
@@ -1295,7 +1305,6 @@ mod tests {
         }
         let mut data = MeasureData::default();
         let g1 = data.group_for_new_measurement(ToolKind::Distance);
-        data.apply_new_measure_mode();
         let g2 = data.group_for_new_measurement(ToolKind::Distance);
         data.move_group(g2, -1);
         assert_eq!(ids(&data), vec![g2, g1]);
@@ -1319,7 +1328,6 @@ mod tests {
             fit1: fit,
             fit2: fit,
         });
-        data.apply_new_measure_mode();
         let d2 = data.group_for_new_measurement(ToolKind::Distance);
         for id in [2, 3] {
             data.tools.push(MeasureTool::Distance {
@@ -1356,5 +1364,112 @@ mod tests {
         let d2 = data.group_for_new_measurement(ToolKind::Distance);
         data.merge_group(d2, d);
         assert!(!data.has_group(d2));
+    }
+
+    // ------------------------------------------- `MeasureData` の互換性
+    //
+    // 測長データは `Command::Measure` にネストして `.nmjson` に入る。
+    // 必須キー（既定値の無いフィールド）を欠かすとファイル全体が開けなく
+    // なるので、どのキーが必須でどれが既定値か・既定値が何かをここで固定する。
+
+    /// 必須キーをすべて持つ `MeasureData` の JSON（ツール無し。
+    /// `active_group` / `link_fit` / `prefs.duplicate` は省略してある）。
+    const MEASURE_REQUIRED: &str = r#"{
+    "prefs": {"angle": "four_dir", "snap": false},
+    "groups": [],
+    "dist_fit1": {"mode": "off", "width_px": 11, "length_px": 31},
+    "dist_fit2": {"mode": "off", "width_px": 11, "length_px": 31},
+    "boundary_fit": {"mode": "off", "width_px": 11, "length_px": 31},
+    "tools": []
+}"#;
+
+    /// 必須キーが欠けると読めないこと（未知キーとして無視されるだけなので、
+    /// キー名を変えて「欠けた」状態を作る）。
+    #[test]
+    fn measure_data_requires_dist_and_boundary_fits() {
+        let no_dist1 = MEASURE_REQUIRED.replace("\"dist_fit1\"", "\"dist_fit1_unknown\"");
+        let err = serde_json::from_str::<MeasureData>(&no_dist1).expect_err("dist_fit1 が無い");
+        assert!(
+            err.to_string().contains("missing field `dist_fit1`"),
+            "{err}"
+        );
+        let no_boundary = MEASURE_REQUIRED.replace("\"boundary_fit\"", "\"boundary_fit_unknown\"");
+        let err =
+            serde_json::from_str::<MeasureData>(&no_boundary).expect_err("boundary_fit が無い");
+        assert!(
+            err.to_string().contains("missing field `boundary_fit`"),
+            "{err}"
+        );
+        let no_tools = MEASURE_REQUIRED.replace("\"tools\"", "\"tools_unknown\"");
+        let err = serde_json::from_str::<MeasureData>(&no_tools).expect_err("tools が無い");
+        assert!(err.to_string().contains("missing field `tools`"), "{err}");
+    }
+
+    /// 省略できるキーは既定値で読めること。`Option` は serde が欠落を
+    /// `None` にするので注釈不要、それ以外は `#[serde(default)]` の値になる。
+    /// 既定値は `Default::default()` と一致しないことがある点に注意。
+    #[test]
+    fn measure_data_optional_field_defaults() {
+        let data: MeasureData = serde_json::from_str(MEASURE_REQUIRED).expect("読める");
+        assert_eq!(data.active_group, None, "Option のキー欠落は None");
+        assert!(
+            !data.link_fit,
+            "link_fit の serde 既定は false（Default::default() の true とは別）"
+        );
+        assert_eq!(data.prefs.duplicate, GroupMode::Keep, "複製は「そのまま」");
+        assert!(MeasureData::default().link_fit, "新規データは link 有効");
+        assert_eq!(GroupMode::default(), GroupMode::NewGroup);
+    }
+
+    /// フィッティング設定は領域サイズが必須で、符号だけ省略できること。
+    /// 未知のフィット方式はファイル全体を落とすこと。
+    #[test]
+    fn fit_settings_requires_region_size_and_defaults_sign() {
+        let err = serde_json::from_str::<FitSettings>(r#"{"mode": "gaussian", "length_px": 31}"#)
+            .expect_err("width_px は必須");
+        assert!(
+            err.to_string().contains("missing field `width_px`"),
+            "{err}"
+        );
+        let fit: FitSettings =
+            serde_json::from_str(r#"{"mode": "gaussian", "width_px": 11, "length_px": 31}"#)
+                .expect("sign は省略できる");
+        assert_eq!(fit.sign, FitSign::Any, "sign の既定は無制約");
+        let err = serde_json::from_str::<FitMode>(r#""lorentzian""#).expect_err("未知の方式");
+        assert!(
+            err.to_string().contains("unknown variant `lorentzian`"),
+            "{err}"
+        );
+    }
+
+    /// 未知のツール種類は無視できず、ファイル全体が読めなくなること。
+    #[test]
+    fn measure_tool_unknown_kind_is_rejected() {
+        let json = MEASURE_REQUIRED.replace(
+            "\"tools\": []",
+            r#""tools": [{"kind": "polyline", "id": 1}]"#,
+        );
+        let err = serde_json::from_str::<MeasureData>(&json).expect_err("未知の種類は読めない");
+        assert!(
+            err.to_string().contains("unknown variant `polyline`"),
+            "{err}"
+        );
+    }
+
+    /// 廃止した設定キー `new_measure` を持つ旧データも読めること（未知キーと
+    /// して無視され、保存し直すと落ちる）。逆方向、つまり旧バージョンが
+    /// 新しいデータを開く場合は必須キーなので `missing field` で開けない。
+    #[test]
+    fn measure_data_ignores_removed_new_measure_pref() {
+        let json = MEASURE_REQUIRED.replace(
+            "\"snap\": false",
+            "\"snap\": false, \"new_measure\": \"new_group\"",
+        );
+        let data: MeasureData = serde_json::from_str(&json).expect("旧キーは無視される");
+        let saved = serde_json::to_string(&data).unwrap();
+        assert!(
+            !saved.contains("new_measure"),
+            "保存し直すと落ちる: {saved}"
+        );
     }
 }

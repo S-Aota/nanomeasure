@@ -348,6 +348,34 @@ impl CommandItem {
 }
 
 /// `.nmjson`（中身は JSON）に書き出すコマンド履歴。
+///
+/// # 互換性の約束
+///
+/// このファイルはバージョン番号を持たない（`version` はリリース前に廃止した。
+/// 付いていても未知キーとして無視される）。互換性はバージョンで分岐せず、
+/// serde の緩さと「新しいフィールドの既定値が旧バージョンの挙動を再現する」
+/// ことで保つ（AGENTS.md）。`app` は書き出すだけで、読み込み時には検証しない。
+///
+/// - 未知のフィールドは、トップレベルでもコマンド・測長データの内側でも
+///   無視される。よって新しいバージョンが足したフィールドがあっても
+///   旧バージョンで開ける。ただし旧バージョンで保存し直すとその値は落ちる。
+/// - 逆に、旧バージョンが必須にしているフィールドを削ると、旧バージョンは
+///   ファイル全体を `missing field` で開けなくなる（部分的には読まない）。
+///   削ってよいのは `#[serde(default)]` か `Option` のフィールドだけ。
+///   実例: `MeasurePreferences::new_measure`（既定値なし）を削除したので、
+///   そのキーを書かない新しいファイルは、旧バージョンでは
+///   `missing field \`new_measure\`` となり開けない。
+/// - 新しいフィールドは `#[serde(default)]`（または `Option<_>`）にし、
+///   既定値は旧バージョンの挙動を再現する。`Default::default()` と serde の
+///   既定値が一致しない例（`MeasureData::link_fit` = false、
+///   `MeasurePreferences::duplicate` = Keep）があるので、必要なら専用の
+///   既定値関数を書く。
+/// - 未知の列挙値（`Command.type`、`MeasureTool.kind`、`Filter.kind`、
+///   `FitMode`、`FitSign`、`LengthUnit` など）と、フィールドの改名・型変更は
+///   `unknown variant` / `invalid type` となりファイル全体が開けなくなる。
+///   列挙値の追加は一方向の非互換になる点に注意する。
+///
+/// この挙動は `mod tests` の `history_*` / `measure_*` テストで固定している。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryFile {
     pub app: String,
@@ -589,5 +617,144 @@ mod tests {
         let img = load_image(&path, &mut cache).expect("testdata が読める");
         assert_eq!(img.depth, 8);
         assert!(img.data.iter().all(|&v| v <= 255));
+    }
+
+    // ------------------------------------------------ .nmjson の互換性
+    //
+    // v1.01 以降でフィールドを足す／削るときの前提をここで固定する。
+    // 足したフィールドは「未知キー」として旧バージョンでも無視されるが、
+    // 旧バージョンで保存し直すと値は落ちる。逆に旧バージョンが必須に
+    // しているキーを削ると、旧バージョンはファイル全体を開けなくなる。
+
+    /// 未知のフィールドはトップレベルでもコマンドや測長データの内側でも
+    /// 無視され、既定値を持つフィールドはキーが無くても既定値で読めること。
+    #[test]
+    fn history_ignores_unknown_fields_at_every_level() {
+        let json = r##"{
+            "app": "nanomeasure",
+            "version": 4,
+            "settings": {"theme": "dark"},
+            "commands": [
+                {"enabled": true, "note": "extra", "command": {"type": "InsertImage", "path": "a.tif"}},
+                {"enabled": true, "command": {"type": "Rotate", "angle_deg": 90.0, "interpolation": "bicubic"}},
+                {"enabled": true, "command": {
+                    "type": "Measure",
+                    "data": {
+                        "prefs": {"angle": "four_dir", "snap": false, "new_measure": "new_group", "zoom_to_fit": true},
+                        "groups": [{"id": 1, "name": "group 1", "kind": "distance", "tint": "#ff0000"}],
+                        "active_group": 1,
+                        "dist_fit1": {"mode": "gaussian", "sign": "positive", "width_px": 11, "length_px": 31, "sigma0": 1.5},
+                        "dist_fit2": {"mode": "off", "sign": "any", "width_px": 11, "length_px": 31},
+                        "boundary_fit": {"mode": "off", "sign": "any", "width_px": 11, "length_px": 31},
+                        "tools": [{
+                            "kind": "distance", "id": 1,
+                            "p1": {"x": 1.0, "y": 2.0}, "p2": {"x": 3.0, "y": 4.0},
+                            "group": 1, "label": "d1",
+                            "fit1": {"mode": "off", "sign": "any", "width_px": 11, "length_px": 31},
+                            "fit2": {"mode": "off", "sign": "any", "width_px": 11, "length_px": 31}
+                        }]
+                    }
+                }},
+                {"enabled": true, "command": {"type": "ExportImage", "output": "{dir}/{filename}.png", "dpi": 300}}
+            ]
+        }"##;
+        let file: HistoryFile =
+            serde_json::from_str(json).expect("未知のフィールドがあっても読める");
+        assert_eq!(file.commands.len(), 4);
+        // 既定値を持つフィールドは、キーが無ければ既定値で読める。
+        let Command::ExportImage {
+            annotation_scale,
+            color,
+            ..
+        } = &file.commands[3].command
+        else {
+            panic!("ExportImage に戻る");
+        };
+        assert_eq!(*annotation_scale, 1.0);
+        assert!(!*color);
+        // 未知のフィールドは保持されない（旧バージョンで保存し直すと落ちる）。
+        let saved = serde_json::to_string(&file).unwrap();
+        for gone in [
+            "version",
+            "settings",
+            "note",
+            "interpolation",
+            "zoom_to_fit",
+            "new_measure",
+            "sigma0",
+            "tint",
+            "label",
+            "dpi",
+        ] {
+            assert!(
+                !saved.contains(gone),
+                "未知のフィールド {gone} が残っている: {saved}"
+            );
+        }
+    }
+
+    /// 必須のトップレベル キー（`app` / `commands`）が欠けると、ファイル
+    /// 全体が読めないこと。旧バージョンが必須にしているキーは削れない。
+    #[test]
+    fn history_rejects_missing_required_top_level_fields() {
+        let err = serde_json::from_str::<HistoryFile>(r#"{}"#).expect_err("app が無い");
+        assert!(err.to_string().contains("missing field `app`"), "{err}");
+        let err = serde_json::from_str::<HistoryFile>(r#"{"app": "nanomeasure"}"#)
+            .expect_err("commands が無い");
+        assert!(
+            err.to_string().contains("missing field `commands`"),
+            "{err}"
+        );
+    }
+
+    /// コマンド行の必須キー（`enabled` / `command`）が欠けると読めないこと。
+    #[test]
+    fn history_rejects_missing_required_command_item_fields() {
+        let no_enabled = r#"{"app": "nanomeasure", "commands": [{"command": {"type": "Rotate", "angle_deg": 1.0}}]}"#;
+        let err = serde_json::from_str::<HistoryFile>(no_enabled).expect_err("enabled が無い");
+        assert!(err.to_string().contains("missing field `enabled`"), "{err}");
+        let no_command = r#"{"app": "nanomeasure", "commands": [{"enabled": true}]}"#;
+        let err = serde_json::from_str::<HistoryFile>(no_command).expect_err("command が無い");
+        assert!(err.to_string().contains("missing field `command`"), "{err}");
+    }
+
+    /// 未知のコマンド種類は無視できず、ファイル全体が読めなくなること。
+    #[test]
+    fn history_rejects_unknown_command_variant() {
+        let json = r#"{"app": "nanomeasure", "commands": [{"enabled": true, "command": {"type": "Crop", "x": 1.0}}]}"#;
+        let err = serde_json::from_str::<HistoryFile>(json).expect_err("未知の種類は読めない");
+        assert!(err.to_string().contains("unknown variant `Crop`"), "{err}");
+    }
+
+    /// 未知の列挙値（単位・フィルタ種類）も同様にファイル全体を落とすこと。
+    #[test]
+    fn history_rejects_unknown_enum_values() {
+        let json = r#"{"app": "nanomeasure", "commands": [{"enabled": true, "command": {"type": "SetScale", "pixels": 1.0, "length": 1.0, "unit": "in"}}]}"#;
+        let err = serde_json::from_str::<HistoryFile>(json).expect_err("未知の単位は読めない");
+        assert!(err.to_string().contains("unknown variant `in`"), "{err}");
+        let err = serde_json::from_str::<Filter>(r#"{"kind": "lorentzian", "sigma": 1.0}"#)
+            .expect_err("未知のフィルタは読めない");
+        assert!(
+            err.to_string().contains("unknown variant `lorentzian`"),
+            "{err}"
+        );
+        let err = serde_json::from_str::<LengthUnit>(r#""in""#).expect_err("未知の単位は読めない");
+        assert!(err.to_string().contains("unknown variant `in`"), "{err}");
+    }
+
+    /// 読めないパスはパニックせず、パスを含むエラー文字列になること
+    /// （アプリはこれをステータスバーへ出す）。
+    #[test]
+    fn history_load_reports_message_for_unreadable_path() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("nanomeasure_missing_{stamp}.nmjson"));
+        let err = HistoryFile::load(&path).expect_err("存在しないパスは読めない");
+        assert!(
+            err.contains("nanomeasure_missing_"),
+            "パスが含まれる: {err}"
+        );
     }
 }

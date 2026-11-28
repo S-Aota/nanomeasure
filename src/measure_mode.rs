@@ -816,26 +816,6 @@ impl MeasureMode {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(t!("mm.new_measure_label").as_ref());
-            if ui
-                .radio_value(
-                    &mut self.data.prefs.new_measure,
-                    GroupMode::NewGroup,
-                    t!("mm.group_add").as_ref(),
-                )
-                .changed()
-                || ui
-                    .radio_value(
-                        &mut self.data.prefs.new_measure,
-                        GroupMode::Keep,
-                        t!("mm.group_keep").as_ref(),
-                    )
-                    .changed()
-            {
-                self.change_once(doc);
-            }
-        });
-        ui.horizontal(|ui| {
             ui.label(t!("mm.duplicate_label").as_ref());
             if ui
                 .radio_value(
@@ -3316,7 +3296,6 @@ impl MeasureMode {
                             fit1,
                             fit2,
                         });
-                        data.apply_new_measure_mode();
                     });
                 }
                 _ => self.in_progress = None,
@@ -3351,7 +3330,6 @@ impl MeasureMode {
                             p3,
                             group,
                         });
-                        data.apply_new_measure_mode();
                     });
                 }
                 _ => self.in_progress = None,

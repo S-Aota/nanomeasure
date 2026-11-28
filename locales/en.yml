@@ -252,7 +252,6 @@ mm:
   angle_free: "Free"
   shift_angle_hint: "Hold Shift while drawing to temporarily invert 4-way ⇔ free"
   snap_label: "Snap:"
-  new_measure_label: "New measurement:"
   duplicate_label: "Duplicate:"
   group_add: "Add group"
   group_keep: "As is"

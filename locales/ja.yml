@@ -252,7 +252,6 @@ mm:
   angle_free: "自由"
   shift_angle_hint: "Shift を押しながら引くと 4 方向 ⇔ 自由を一時的に反転"
   snap_label: "スナップ:"
-  new_measure_label: "新規測長:"
   duplicate_label: "複製:"
   group_add: "グループを追加"
   group_keep: "そのまま"
