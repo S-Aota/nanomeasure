@@ -4,9 +4,13 @@ app:
 menu:
   file: "ファイル"
   insert_image: "画像を挿入..."
-  save_history: "コマンド履歴を保存..."
+  save: "保存"
+  save_hover: "コマンド履歴を上書き保存します。まだ保存していないタブは保存先を尋ねます"
+  save_as: "名前を付けて保存..."
   open_history: "コマンド履歴を開く..."
-  apply_history: "コマンド履歴を現在の画像に適用..."
+  recent: "最近使ったファイル"
+  recent_empty: "（なし）"
+  recent_clear: "最近使ったファイルを消去"
   export_image: "画像を書き出し..."
   settings: "設定..."
   close_tab: "タブを閉じる"
@@ -42,8 +46,18 @@ menu:
 
 tab:
   close_hover: "タブを閉じる"
+  close_unsaved_hover: "未保存の変更があります。クリックすると保存するか確認してから閉じます"
+  untitled_hover: "まだファイルに保存されていません（Ctrl+S で保存）"
   insert_hover: "画像を挿入"
   empty: "(空)"
+
+close:
+  title: "未保存の変更"
+  body: "「%{name}」には保存されていない変更があります。閉じる前に保存しますか？"
+  body_quit: "「%{name}」には保存されていない変更があります。終了する前に保存しますか？"
+  save: "保存"
+  discard: "保存しない"
+  cancel: "キャンセル"
 
 panel:
   dirty_hint: "未反映の変更があります。押すとコマンドを実行して表示を更新します"
@@ -78,9 +92,10 @@ status:
   saved_to: "%{path} に保存しました。"
   exported_to: "%{path} に書き出しました。"
   export_failed: "書き出しに失敗しました: %{error}"
-  history_opened: "コマンド履歴を開きました。"
-  added_count: "%{count} 件の処理を追加しました。"
-  drop_here: "ドロップして画像を挿入"
+  history_opened: "コマンド履歴「%{name}」を開きました。"
+  recent_cleared: "最近使ったファイルの一覧を消去しました。"
+  recent_missing: "%{path} が見つかりませんでした。一覧から外しました。"
+  drop_here: "ドロップして開く（画像 / .nmjson）"
 
 dialogs:
   filter_image: "画像"
@@ -90,13 +105,13 @@ dialogs:
   filter_reg: "レジストリ ファイル"
   title_save_history: "コマンド履歴を保存"
   title_open_history: "コマンド履歴を開く"
-  title_apply_history: "コマンド履歴を現在の画像に適用"
   title_export_image: "画像を書き出し"
 
 help:
   title: "操作方法"
-  drag_drop: "・画像表示領域にファイルをドラッグ&ドロップすると画像を挿入します。"
+  drag_drop: "・画像表示領域にファイルをドラッグ&ドロップすると、画像は画像として挿入し、.nmjson はコマンド履歴として新しいタブで開きます。"
   history_files: "・コマンド履歴は .nmjson ファイル（中身は JSON）に保存します。.nmjson のダブルクリックやドラッグ&ドロップで履歴を開けます（関連付けの登録は ヘルプ → ファイル関連付け）。"
+  save_shortcuts: "・コマンド履歴はタブごとのファイルです。Ctrl+S で上書き保存、Ctrl+Shift+S で名前を付けて保存、Ctrl+O で開きます。未保存の変更があるとタブ名の右に ● が付き、タブやウィンドウを閉じるときは保存するか確認します。"
   zoom: "・マウスホイールで拡大縮小（カーソル位置を中心）。"
   pan: "・右ドラッグでパン。"
   reopen_params: "・右のリストの行をダブルクリックすると、その処理のパラメータを再編集できます。"
@@ -305,7 +320,7 @@ exp:
   unsupported_ext: "%{path} は対応していない拡張子です（tif / png / jpg）"
 
 view:
-  drop_hint: "ここに画像をドラッグ&ドロップ\n（ファイル → 画像を挿入 でも開けます）"
+  drop_hint: "ここに画像または .nmjson をドラッグ&ドロップ\n（ファイル → 画像を挿入 / コマンド履歴を開く でも開けます）"
 
 fonts:
   not_found: "日本語フォントが見つかりませんでした。日本語が表示されない場合があります。"

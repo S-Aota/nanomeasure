@@ -1,6 +1,6 @@
 //! タブ 1 枚分の状態。コマンド履歴・中間結果・表示状態を画像単位で持つ。
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,7 +161,11 @@ impl CommandLists {
 }
 
 pub struct Document {
+    /// タブに出す表示名。ファイルに保存済みならそのファイル名、
+    /// まだ保存していなければ読み込んだ画像のファイル名。
     pub title: String,
+    /// このタブのコマンド履歴ファイル。まだ一度も保存していなければ `None`。
+    path: Option<PathBuf>,
     pub commands: CommandLists,
     /// `stages[i]` = グローバル添字 i のコマンドを適用し終えた結果。
     /// 無効な行は直前の結果をそのまま持つ。
@@ -176,12 +180,19 @@ pub struct Document {
     /// Shift クリックの範囲選択の起点。
     anchor: Option<usize>,
     pub view: ImageView,
+    /// 最後に保存／読み込みしたときの内容。未保存かどうかの比較元。
+    saved: Vec<CommandItem>,
+    /// 内容が変わりうる操作のたびに増える版番号。未保存判定のキャッシュに使う。
+    revision: u64,
+    /// `revision` 時点の未保存判定。
+    modified: Cell<Option<(u64, bool)>>,
 }
 
 impl Document {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            path: None,
             commands: CommandLists::default(),
             stages: Vec::new(),
             dirty_from: None,
@@ -190,11 +201,44 @@ impl Document {
             selection: BTreeSet::new(),
             anchor: None,
             view: ImageView::default(),
+            saved: Vec::new(),
+            revision: 0,
+            modified: Cell::new(None),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
+    }
+
+    // ------------------------------------------------------ ファイルと未保存
+
+    /// このタブのコマンド履歴ファイル。未保存なら `None`。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 保存／読み込みした内容とファイルを確定する。以後の変更だけが未保存になる。
+    pub fn mark_saved(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path {
+            self.path = Some(path);
+        }
+        self.saved = self.commands.iter().cloned().collect();
+        self.modified.set(Some((self.revision, false)));
+    }
+
+    /// 最後に保存／読み込みした内容からコマンドが変わっているか。
+    /// 内容そのものを比べるので、キャンセルや取り消しで編集前の状態に
+    /// 戻れば未保存にはならない。
+    pub fn is_modified(&self) -> bool {
+        if let Some((revision, modified)) = self.modified.get()
+            && revision == self.revision
+        {
+            return modified;
+        }
+        let modified = self.commands.iter().ne(self.saved.iter());
+        self.modified.set(Some((self.revision, modified)));
+        modified
     }
 
     /// パイプラインの最終結果。
@@ -410,6 +454,11 @@ impl Document {
             Some(existing) => existing.min(index),
             None => index,
         });
+        // 内容が変わった可能性があるので未保存判定をやり直させる
+        // （内容そのものは `is_modified` が比較するので、変わっていなければ
+        // 未保存にはならない）。
+        self.revision = self.revision.wrapping_add(1);
+        self.modified.set(None);
     }
 
     /// 全コマンドを最初から計算し直す（ファイルの再読み込みを含む）。
@@ -653,5 +702,43 @@ mod tests {
         doc.move_command(0, 1);
         assert!(doc.is_dirty());
         assert!(doc.result().is_none(), "画像挿入が無いので結果は出ない");
+    }
+
+    /// 未保存は「保存した内容と違うか」で判定すること。編集しても元に戻せば
+    /// 未保存にはならず、並べ替え・有効無効・削除も未保存として扱う。
+    #[test]
+    fn modified_follows_content_not_operations() {
+        let mut doc = doc_with(2);
+        assert!(doc.is_modified(), "保存前は未保存");
+        doc.mark_saved(Some(PathBuf::from("a.nmjson")));
+        assert!(!doc.is_modified());
+        assert_eq!(doc.path(), Some(Path::new("a.nmjson")));
+
+        // 追加 → 未保存、元に戻す → 未保存ではない。
+        doc.push_command(Command::Rotate { angle_deg: 9.0 });
+        assert!(doc.is_modified());
+        doc.remove_command(2);
+        assert!(!doc.is_modified());
+
+        // 並べ替え
+        doc.move_command(0, 1);
+        assert!(doc.is_modified());
+        doc.move_command(1, -1);
+        assert!(!doc.is_modified(), "元の並びに戻れば未保存ではない");
+
+        // 有効無効（UI は値を書き換えてから invalidate_from を呼ぶ）
+        doc.commands.get_mut(0).expect("行は範囲内").enabled = false;
+        doc.invalidate_from(0);
+        assert!(doc.is_modified());
+    }
+
+    /// 保存でファイルと内容が確定し、以後の変更だけが未保存になること。
+    #[test]
+    fn mark_saved_keeps_path_when_omitted() {
+        let mut doc = doc_with(1);
+        doc.mark_saved(Some(PathBuf::from("a.nmjson")));
+        doc.mark_saved(None);
+        assert_eq!(doc.path(), Some(Path::new("a.nmjson")));
+        assert!(!doc.is_modified());
     }
 }

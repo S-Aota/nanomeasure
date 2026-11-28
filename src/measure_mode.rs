@@ -21,9 +21,10 @@ use crate::document::Document;
 use crate::frame::Scale;
 use crate::gray::Gray16;
 use crate::measure::{
-    AngleMode, ComputedMeasure, ComputedTool, FitMode, FitSettings, FitSign, GroupMode,
-    MeasureData, MeasureTool, Pt2, SnapLine, ToolKind, angle_deg_between, format_angle,
-    format_measurement, snap_angle_four, snap_distance,
+    AngleMode, ComputedMeasure, ComputedTool, FIT_LENGTH_MAX, FIT_LENGTH_MIN, FIT_WIDTH_MAX,
+    FIT_WIDTH_MIN, FitMode, FitSettings, FitSign, GroupMode, MeasureData, MeasureTool, Pt2,
+    SnapLine, ToolKind, angle_deg_between, format_angle, format_measurement, snap_angle_four,
+    snap_distance,
 };
 use crate::measure_fit::{self, FitRegion, GaussFit};
 use crate::settings::format_length;
@@ -1426,7 +1427,8 @@ fn fit_settings_ui(ui: &mut Ui, settings: &mut FitSettings) -> FitUiOutcome {
         });
     }
     let w = ui.add(
-        egui::Slider::new(&mut settings.width_px, 1..=20).text(t!("mm.region_width").as_ref()),
+        egui::Slider::new(&mut settings.width_px, FIT_WIDTH_MIN..=FIT_WIDTH_MAX)
+            .text(t!("mm.region_width").as_ref()),
     );
     if w.drag_started() {
         outcome.began_change = true;
@@ -1435,7 +1437,8 @@ fn fit_settings_ui(ui: &mut Ui, settings: &mut FitSettings) -> FitUiOutcome {
         outcome.changed = true;
     }
     let l = ui.add(
-        egui::Slider::new(&mut settings.length_px, 1..=50).text(t!("mm.region_height").as_ref()),
+        egui::Slider::new(&mut settings.length_px, FIT_LENGTH_MIN..=FIT_LENGTH_MAX)
+            .text(t!("mm.region_height").as_ref()),
     );
     if l.drag_started() {
         outcome.began_change = true;

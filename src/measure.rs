@@ -135,6 +135,14 @@ pub enum GroupMode {
     Keep,
 }
 
+/// 検出領域の横長さ（平均方向）の範囲。UI のスライダーと、読み込み時の
+/// 補正（[`MeasureData::sanitize`]）で共用する。
+pub const FIT_WIDTH_MIN: u32 = 1;
+pub const FIT_WIDTH_MAX: u32 = 20;
+/// 検出領域の縦長さ（フィッティング方向）の範囲。UI と読み込み時の補正で共用する。
+pub const FIT_LENGTH_MIN: u32 = 1;
+pub const FIT_LENGTH_MAX: u32 = 100;
+
 /// 1 端点ぶんのフィッティング設定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FitSettings {
@@ -142,9 +150,9 @@ pub struct FitSettings {
     /// 振幅の符号制約。モード 2/3（ガウシアン・微分ガウシアン）共通。
     #[serde(default)]
     pub sign: FitSign,
-    /// 検出領域の横長さ（平均方向、ノイズ軽減）。1..=20。
+    /// 検出領域の横長さ（平均方向、ノイズ軽減）。UI の範囲は 1..=20。
     pub width_px: u32,
-    /// 検出領域の縦長さ（フィッティング方向）。1..=50。
+    /// 検出領域の縦長さ（フィッティング方向）。UI の範囲は 1..=100。
     pub length_px: u32,
 }
 
@@ -156,6 +164,16 @@ impl Default for FitSettings {
             width_px: 11,
             length_px: 31,
         }
+    }
+}
+
+impl FitSettings {
+    /// UI の範囲外の値を丸める。外部で編集されたファイルを読んでも計算が
+    /// 壊れないようにするため（幅 0 は平均で 0 除算になり、微分ガウシアンの
+    /// フィッティングが NaN でパニックする）。
+    pub fn sanitize(&mut self) {
+        self.width_px = self.width_px.clamp(FIT_WIDTH_MIN, FIT_WIDTH_MAX);
+        self.length_px = self.length_px.clamp(FIT_LENGTH_MIN, FIT_LENGTH_MAX);
     }
 }
 
@@ -323,6 +341,70 @@ impl MeasureData {
     /// `gid` のグループがまだ存在するか。
     pub fn has_group(&self, gid: u64) -> bool {
         self.groups.iter().any(|g| g.id == gid)
+    }
+
+    /// 読み込んだデータを実行できる状態に整える。
+    ///
+    /// - フィッティング設定の領域サイズを UI の範囲へ丸める。
+    /// - グループ id の重複を落とし、存在しないグループを指す参照
+    ///   （`active_group` と二点間測長・角度の `group`）を直す。
+    ///   補助線（`Boundary`）の `group` は使わない値（0 固定）なので触らない。
+    /// - 選んでいたグループが無くなっていれば "new group" に戻す。
+    ///
+    /// 外部で手編集されたファイルを読んでも、計算や描画が壊れないようにする。
+    pub fn sanitize(&mut self) {
+        self.dist_fit1.sanitize();
+        self.dist_fit2.sanitize();
+        self.boundary_fit.sanitize();
+        for tool in &mut self.tools {
+            match tool {
+                MeasureTool::Distance { fit1, fit2, .. } => {
+                    fit1.sanitize();
+                    fit2.sanitize();
+                }
+                MeasureTool::Boundary { fit, .. } => fit.sanitize(),
+                MeasureTool::Offset { .. } | MeasureTool::Angle { .. } => {}
+            }
+        }
+        self.sanitize_groups();
+    }
+
+    /// グループ id の重複を落とし、測定ツールのグループ参照を既存の
+    /// グループへ向け直す。欠番の参照は、欠番 id ごとに 1 つ作った
+    /// グループへまとめ直す（元の分け方をなるべく保つ）。
+    fn sanitize_groups(&mut self) {
+        let mut seen = HashSet::new();
+        self.groups.retain(|g| seen.insert(g.id));
+        let mut repairs: HashMap<u64, u64> = HashMap::new();
+        for i in 0..self.tools.len() {
+            if !self.tools[i].is_measurement() {
+                continue;
+            }
+            let Some(gid) = self.tools[i].group() else {
+                continue;
+            };
+            if self.has_group(gid) {
+                continue;
+            }
+            let kind = match &self.tools[i] {
+                MeasureTool::Angle { .. } => ToolKind::Angle,
+                _ => ToolKind::Distance,
+            };
+            let new_id = match repairs.get(&gid) {
+                Some(&id) => id,
+                None => {
+                    let id = self.push_group(kind, false);
+                    repairs.insert(gid, id);
+                    id
+                }
+            };
+            self.tools[i].set_group(new_id);
+        }
+        if let Some(gid) = self.active_group
+            && !self.has_group(gid)
+        {
+            self.active_group = None;
+        }
     }
 
     /// 新しい測定の入れ先グループ。
@@ -1364,6 +1446,181 @@ mod tests {
         let d2 = data.group_for_new_measurement(ToolKind::Distance);
         data.merge_group(d2, d);
         assert!(!data.has_group(d2));
+    }
+
+    // ---------------------------------------------- 読み込み時の補正
+    //
+    // `.nmjson` は手で編集できるので、読み込み時に UI の範囲と参照を整える
+    // （`MeasureData::sanitize`）。計算や描画が壊れないことをここで固定する。
+
+    #[test]
+    fn sanitize_clamps_fit_region_to_ui_range() {
+        let mut data = MeasureData::default();
+        data.dist_fit1.width_px = 0;
+        data.dist_fit1.length_px = 500;
+        data.dist_fit2.width_px = 99;
+        data.dist_fit2.length_px = 0;
+        data.boundary_fit.width_px = FIT_WIDTH_MAX;
+        data.boundary_fit.length_px = FIT_LENGTH_MAX;
+        data.sanitize();
+        assert_eq!(data.dist_fit1.width_px, FIT_WIDTH_MIN);
+        assert_eq!(data.dist_fit1.length_px, FIT_LENGTH_MAX);
+        assert_eq!(data.dist_fit2.width_px, FIT_WIDTH_MAX);
+        assert_eq!(data.dist_fit2.length_px, FIT_LENGTH_MIN);
+        // 範囲内の値はそのまま。
+        assert_eq!(data.boundary_fit.width_px, FIT_WIDTH_MAX);
+        assert_eq!(data.boundary_fit.length_px, FIT_LENGTH_MAX);
+    }
+
+    #[test]
+    fn sanitize_clamps_tool_fit_settings() {
+        let mut data = MeasureData::default();
+        let g = data.group_for_new_measurement(ToolKind::Distance);
+        let too_small = FitSettings {
+            mode: FitMode::DerivativeGaussian,
+            sign: FitSign::Any,
+            width_px: 0,
+            length_px: 0,
+        };
+        data.tools.push(MeasureTool::Distance {
+            id: 1,
+            p1: pt(0.0, 0.0),
+            p2: pt(1.0, 0.0),
+            group: g,
+            fit1: too_small,
+            fit2: too_small,
+        });
+        data.tools.push(MeasureTool::Boundary {
+            id: 2,
+            p1: pt(0.0, 0.0),
+            p2: pt(1.0, 0.0),
+            group: 0,
+            fit: too_small,
+        });
+        data.sanitize();
+        let MeasureTool::Distance { fit1, fit2, .. } = &data.tools[0] else {
+            panic!("Distance に戻る");
+        };
+        assert_eq!(fit1.width_px, FIT_WIDTH_MIN);
+        assert_eq!(fit1.length_px, FIT_LENGTH_MIN);
+        assert_eq!(fit2.width_px, FIT_WIDTH_MIN);
+        assert_eq!(fit2.length_px, FIT_LENGTH_MIN);
+        let MeasureTool::Boundary { fit, .. } = &data.tools[1] else {
+            panic!("Boundary に戻る");
+        };
+        assert_eq!(fit.width_px, FIT_WIDTH_MIN);
+        assert_eq!(fit.length_px, FIT_LENGTH_MIN);
+        // 補助線の group は使わない値（0 固定）なので触らない。
+        assert_eq!(data.tools[1].group(), Some(0));
+        assert_eq!(
+            data.groups.len(),
+            1,
+            "補助線の group 0 でグループを作らない"
+        );
+    }
+
+    #[test]
+    fn sanitize_clears_dangling_active_group() {
+        let mut data = MeasureData::default();
+        data.active_group = Some(42);
+        data.sanitize();
+        assert_eq!(data.active_group, None, "new group に戻る");
+    }
+
+    #[test]
+    fn sanitize_repairs_dangling_tool_groups() {
+        let mut data = MeasureData::default();
+        let existing = data.group_for_new_measurement(ToolKind::Distance);
+        let fit = FitSettings::default();
+        for (id, group) in [(1, existing), (2, 7), (3, 7)] {
+            data.tools.push(MeasureTool::Distance {
+                id,
+                p1: pt(0.0, 0.0),
+                p2: pt(1.0, 0.0),
+                group,
+                fit1: fit,
+                fit2: fit,
+            });
+        }
+        data.tools.push(MeasureTool::Angle {
+            id: 4,
+            p1: pt(0.0, 0.0),
+            p2: pt(1.0, 0.0),
+            p3: pt(2.0, 0.0),
+            group: 8,
+        });
+        assert_eq!(data.groups.len(), 1);
+        data.sanitize();
+        assert_eq!(data.groups.len(), 3, "欠番ごとに 1 グループを作る");
+        assert_eq!(
+            data.tools[0].group(),
+            Some(existing),
+            "既存の参照はそのまま"
+        );
+        let repaired7 = data.tools[1].group().expect("補正される");
+        assert_ne!(repaired7, 7);
+        assert_eq!(
+            data.tools[2].group(),
+            Some(repaired7),
+            "同じ欠番は同じグループ"
+        );
+        assert_eq!(
+            data.groups
+                .iter()
+                .find(|g| g.id == repaired7)
+                .unwrap()
+                .kind(),
+            ToolKind::Distance
+        );
+        let repaired8 = data.tools[3].group().expect("補正される");
+        assert_eq!(
+            data.groups
+                .iter()
+                .find(|g| g.id == repaired8)
+                .unwrap()
+                .kind(),
+            ToolKind::Angle
+        );
+        assert_eq!(data.active_group, None, "結果リストの選択は変えない");
+    }
+
+    #[test]
+    fn sanitize_drops_duplicate_group_ids() {
+        let mut data = MeasureData::default();
+        data.groups = vec![
+            MeasureGroup {
+                id: 1,
+                name: "first".to_owned(),
+                kind: Some(ToolKind::Distance),
+            },
+            MeasureGroup {
+                id: 1,
+                name: "second".to_owned(),
+                kind: Some(ToolKind::Angle),
+            },
+        ];
+        data.sanitize();
+        assert_eq!(data.groups.len(), 1);
+        assert_eq!(data.groups[0].name, "first");
+    }
+
+    /// 通常のデータは何も変わらない（保存 → 読み込みの往復で差が出ない）。
+    #[test]
+    fn sanitize_keeps_valid_data_unchanged() {
+        let mut data = MeasureData::default();
+        let g = data.group_for_new_measurement(ToolKind::Distance);
+        data.tools.push(MeasureTool::Distance {
+            id: 1,
+            p1: pt(0.0, 0.0),
+            p2: pt(10.0, 0.0),
+            group: g,
+            fit1: FitSettings::default(),
+            fit2: FitSettings::default(),
+        });
+        data.active_group = Some(g);
+        let before = data.clone();
+        data.sanitize();
+        assert_eq!(data, before);
     }
 
     // ------------------------------------------- `MeasureData` の互換性

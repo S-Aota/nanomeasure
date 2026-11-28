@@ -44,14 +44,51 @@ enum Action {
     PasteCommands,
     Recompute,
     ReloadSources,
-    SaveHistory,
+    /// 上書き保存。ファイルが無ければ「名前を付けて保存」になる。
+    Save,
+    /// 名前を付けて保存...
+    SaveAs,
     OpenHistory,
-    ApplyHistory,
+    /// 最近使ったファイルを開く（`settings.recent` の添字）。
+    OpenRecent(usize),
+    /// 最近使ったファイルの一覧を空にする。
+    ClearRecent,
     ExportImage,
     OpenSettings,
     SwitchTab(usize),
     CloseTab(usize),
     Quit,
+}
+
+/// 保存のしかた。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveKind {
+    /// ファイルがあれば上書き、無ければ名前を付けて保存。
+    Save,
+    /// 常に保存先を尋ねる。
+    SaveAs,
+}
+
+/// 保存していない変更があるまま閉じようとしている対象。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseTarget {
+    Tab(usize),
+    Quit,
+}
+
+/// 「保存しますか？」の確認待ち。`doc` が確認中のタブ。
+#[derive(Clone, Copy)]
+struct PendingClose {
+    target: CloseTarget,
+    doc: usize,
+}
+
+/// 保存確認の選択肢。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// リストの行をクリックしたときの選択のしかた。
@@ -89,6 +126,11 @@ pub struct TemApp {
     /// 編集中にタブ切り替えを試みたときの警告。編集中なら切り替えず、
     /// ポップアップを出して操作を無効化する。
     tab_switch_warning: Option<usize>,
+    /// 「保存しますか？」の確認待ち。確認が終わるまで閉じるのを保留する。
+    pending_close: Option<PendingClose>,
+    /// 終了の確認が済み、実際にウィンドウを閉じる段階か。
+    /// 閉じる要求を横取りして確認を出し直さないための印。
+    quit_confirmed: bool,
     status: String,
     error: Option<String>,
     /// コマンドのコピー用。タブをまたいで貼り付けられるようにアプリ側で持つ。
@@ -101,7 +143,11 @@ impl TemApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_files: Vec<PathBuf>) -> Self {
         crate::fonts::install_japanese_font(&cc.egui_ctx);
         // 保存済みの言語設定を翻訳へ反映し、ウィンドウタイトルも言語に合わせる。
-        let settings = Settings::load(cc.storage);
+        let mut settings = Settings::load(cc.storage);
+        // 「最近使ったファイル」はコマンド履歴だけ。以前の版が記録した画像などを落とす。
+        settings
+            .recent
+            .retain(|path| is_history_file(std::path::Path::new(path)));
         rust_i18n::set_locale(settings.language.code());
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Title(t!("app.title").into_owned()));
@@ -123,6 +169,8 @@ impl TemApp {
             license_open: false,
             assoc_open: false,
             tab_switch_warning: None,
+            pending_close: None,
+            quit_confirmed: false,
             status: t!("status.initial").into_owned(),
             error: None,
             clipboard: Vec::new(),
@@ -146,6 +194,12 @@ impl TemApp {
         self.doc().result().is_some()
     }
 
+    /// 開いたファイルを今のタブに入れてよいか（中身も未保存の変更も無いときだけ）。
+    fn active_tab_is_reusable(&self) -> bool {
+        let doc = self.doc();
+        doc.is_empty() && !doc.is_modified()
+    }
+
     // ------------------------------------------------------------- 描画
 
     fn ui_menu_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -157,22 +211,60 @@ impl TemApp {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("menu.save_history").as_ref()).clicked() {
-                        actions.push(Action::SaveHistory);
-                        ui.close();
-                    }
-                    if ui.button(t!("menu.open_history").as_ref()).clicked() {
-                        actions.push(Action::OpenHistory);
-                        ui.close();
-                    }
                     if ui
-                        .add_enabled(
-                            self.has_image(),
-                            egui::Button::new(t!("menu.apply_history").as_ref()),
+                        .add(
+                            egui::Button::new(t!("menu.open_history").as_ref())
+                                .shortcut_text("Ctrl+O"),
                         )
                         .clicked()
                     {
-                        actions.push(Action::ApplyHistory);
+                        actions.push(Action::OpenHistory);
+                        ui.close();
+                    }
+                    ui.menu_button(t!("menu.recent").as_ref(), |ui| {
+                        if self.settings.recent.is_empty() {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(t!("menu.recent_empty").as_ref()),
+                            );
+                        } else {
+                            for (i, entry) in self.settings.recent.iter().enumerate() {
+                                let path = std::path::Path::new(entry);
+                                // ファイル名＋フォルダを 1 行で出し、全体はツールチップで見せる。
+                                let label = recent_label(ui, path);
+                                if ui
+                                    .button(label)
+                                    .on_hover_text(path.to_string_lossy())
+                                    .clicked()
+                                {
+                                    actions.push(Action::OpenRecent(i));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(t!("menu.recent_clear").as_ref()).clicked() {
+                                actions.push(Action::ClearRecent);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .add(egui::Button::new(t!("menu.save").as_ref()).shortcut_text("Ctrl+S"))
+                        .on_hover_text(t!("menu.save_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(Action::Save);
+                        ui.close();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(t!("menu.save_as").as_ref())
+                                .shortcut_text("Ctrl+Shift+S"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::SaveAs);
                         ui.close();
                     }
                     ui.separator();
@@ -191,7 +283,13 @@ impl TemApp {
                         actions.push(Action::OpenSettings);
                         ui.close();
                     }
-                    if ui.button(t!("menu.close_tab").as_ref()).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(t!("menu.close_tab").as_ref())
+                                .shortcut_text("Ctrl+W"),
+                        )
+                        .clicked()
+                    {
                         actions.push(Action::CloseTab(self.active));
                         ui.close();
                     }
@@ -374,7 +472,15 @@ impl TemApp {
                     for i in 0..self.docs.len() {
                         let selected = i == self.active;
                         let title = self.docs[i].title.clone();
-                        if ui.selectable_label(selected, title).clicked() && !selected {
+                        // 保存していない変更があるタブは、× の代わりに丸を出す。
+                        let modified = self.docs[i].is_modified();
+                        let path = self.docs[i].path().map(|p| p.to_path_buf());
+                        let hover = match &path {
+                            Some(path) => path.to_string_lossy().into_owned(),
+                            None => t!("tab.untitled_hover").into_owned(),
+                        };
+                        let tab = ui.selectable_label(selected, title).on_hover_text(hover);
+                        if tab.clicked() && !selected {
                             // コマンド編集中（ダイアログ・測長モード）は切り替えない。
                             // 警告を出して操作を無効化する。
                             if self.dialog_open() {
@@ -383,11 +489,7 @@ impl TemApp {
                                 actions.push(Action::SwitchTab(i));
                             }
                         }
-                        if ui
-                            .add(egui::Button::new("×").small().frame(false))
-                            .on_hover_text(t!("tab.close_hover").as_ref())
-                            .clicked()
-                        {
+                        if self.tab_close_button(ui, modified) {
                             actions.push(Action::CloseTab(i));
                         }
                         ui.separator();
@@ -402,6 +504,33 @@ impl TemApp {
                 });
             });
         });
+    }
+
+    /// タブ右端の閉じるボタン。保存していない変更があるときは × の代わりに
+    /// 丸を描き、ホバー中だけ × に戻す（VS Code と同じ見え方）。
+    /// 押すと閉じる（未保存なら保存するか確認する）。
+    fn tab_close_button(&self, ui: &mut Ui, modified: bool) -> bool {
+        let hint = if modified {
+            t!("tab.close_unsaved_hover")
+        } else {
+            t!("tab.close_hover")
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::click());
+        let resp = resp.on_hover_text(hint.as_ref());
+        let hovered = resp.hovered();
+        let (text, color) = match (modified, hovered) {
+            (true, false) => ("●", ui.visuals().warn_fg_color),
+            (_, true) => ("×", ui.visuals().strong_text_color()),
+            (false, false) => ("×", ui.visuals().weak_text_color()),
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(11.0),
+            color,
+        );
+        resp.clicked()
     }
 
     fn ui_status_bar(&mut self, ui: &mut Ui) {
@@ -694,6 +823,7 @@ impl TemApp {
             .show(ctx, |ui| {
                 ui.label(t!("help.drag_drop").as_ref());
                 ui.label(t!("help.history_files").as_ref());
+                ui.label(t!("help.save_shortcuts").as_ref());
                 ui.label(t!("help.zoom").as_ref());
                 ui.label(t!("help.pan").as_ref());
                 ui.label(t!("help.reopen_params").as_ref());
@@ -897,9 +1027,20 @@ impl TemApp {
                 self.status = t!("status.reloaded").into_owned();
                 ctx.request_repaint();
             }
-            Action::SaveHistory => self.save_history(),
+            Action::Save => {
+                let index = self.active;
+                self.save_doc(index, SaveKind::Save);
+            }
+            Action::SaveAs => {
+                let index = self.active;
+                self.save_doc(index, SaveKind::SaveAs);
+            }
             Action::OpenHistory => self.open_history(),
-            Action::ApplyHistory => self.apply_history(),
+            Action::OpenRecent(index) => self.open_recent(index),
+            Action::ClearRecent => {
+                self.settings.clear_recent();
+                self.status = t!("status.recent_cleared").into_owned();
+            }
             Action::ExportImage => self.export_image(),
             Action::SwitchTab(i) => {
                 // ダイアログ・測長モードは開いたタブのコマンド添字を持つので、
@@ -910,8 +1051,8 @@ impl TemApp {
                 }
                 self.active = i.min(self.docs.len() - 1);
             }
-            Action::CloseTab(i) => self.close_tab(i),
-            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::CloseTab(i) => self.begin_close(ctx, CloseTarget::Tab(i)),
+            Action::Quit => self.begin_close(ctx, CloseTarget::Quit),
         }
     }
 
@@ -1016,7 +1157,11 @@ impl TemApp {
                     dialog = dialog.set_directory(parent);
                 }
                 if let Some(new_path) = dialog.pick_file() {
-                    doc.title = file_label(&new_path);
+                    // タブ名は、まだファイルに保存していないときだけ画像名にする
+                    // （保存済みなら履歴ファイル名のまま）。
+                    if doc.path().is_none() {
+                        doc.title = file_label(&new_path);
+                    }
                     if let Some(item) = doc.commands.get_mut(index) {
                         item.command = Command::InsertImage { path: new_path };
                     }
@@ -1052,12 +1197,15 @@ impl TemApp {
         // 読めなければ何も足さず、スケール未設定 (None) のまま扱う。
         let auto_scale = metadata::read_tiff_scale(&path);
 
-        if !self.docs[self.active].is_empty() {
+        if !self.active_tab_is_reusable() {
             self.docs.push(Document::new(""));
             self.active = self.docs.len() - 1;
         }
         let doc = &mut self.docs[self.active];
-        doc.title = file_label(&path);
+        // タブ名は、まだファイルに保存していないときだけ画像名にする。
+        if doc.path().is_none() {
+            doc.title = file_label(&path);
+        }
         doc.push_command(Command::InsertImage { path });
         if let Some(scale) = auto_scale {
             doc.push_command(Command::scale_from(scale));
@@ -1085,6 +1233,124 @@ impl TemApp {
             self.docs.push(Document::new(t!("tab.empty")));
         }
         self.active = self.active.min(self.docs.len() - 1);
+    }
+
+    // ------------------------------------------------------ 保存と閉じる確認
+
+    /// 未保存の変更があれば保存するか尋ねてから閉じる。無ければそのまま閉じる。
+    fn begin_close(&mut self, ctx: &egui::Context, target: CloseTarget) {
+        // プレビュー中の値を確定させてから、実際に保存される内容で確認する。
+        if self.dialog_open() {
+            self.close_dialogs();
+        }
+        match target {
+            CloseTarget::Tab(index) => {
+                if index >= self.docs.len() {
+                    return;
+                }
+                if self.docs[index].is_modified() {
+                    self.pending_close = Some(PendingClose { target, doc: index });
+                } else {
+                    self.close_tab(index);
+                }
+            }
+            CloseTarget::Quit => match self.next_modified_from(0) {
+                Some(doc) => self.pending_close = Some(PendingClose { target, doc }),
+                None => self.quit_now(ctx),
+            },
+        }
+    }
+
+    /// `from` 以降で最初に未保存のタブ。
+    fn next_modified_from(&self, from: usize) -> Option<usize> {
+        (from..self.docs.len()).find(|&i| self.docs[i].is_modified())
+    }
+
+    /// 終了の確認が済んだのでウィンドウを閉じる。
+    fn quit_now(&mut self, ctx: &egui::Context) {
+        self.pending_close = None;
+        self.quit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 閉じる確認の選択を反映する。
+    fn resolve_close(&mut self, ctx: &egui::Context, choice: CloseChoice) {
+        let Some(pending) = self.pending_close else {
+            return;
+        };
+        match choice {
+            CloseChoice::Cancel => self.pending_close = None,
+            CloseChoice::Discard => self.close_confirmed(ctx, pending),
+            CloseChoice::Save => {
+                if self.save_doc(pending.doc, SaveKind::Save) {
+                    self.close_confirmed(ctx, pending);
+                } else {
+                    // 保存先の選択をキャンセルした・保存に失敗したので閉じない。
+                    self.pending_close = None;
+                }
+            }
+        }
+    }
+
+    /// 保存するか破棄することが決まった後の処理。
+    fn close_confirmed(&mut self, ctx: &egui::Context, pending: PendingClose) {
+        match pending.target {
+            CloseTarget::Tab(index) => {
+                self.pending_close = None;
+                self.close_tab(index);
+            }
+            CloseTarget::Quit => match self.next_modified_from(pending.doc + 1) {
+                Some(doc) => {
+                    self.pending_close = Some(PendingClose {
+                        target: CloseTarget::Quit,
+                        doc,
+                    });
+                }
+                None => self.quit_now(ctx),
+            },
+        }
+    }
+
+    /// 未保存のまま閉じようとしたときの保存確認。背後の UI は操作できない。
+    fn ui_close_prompt(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_close else {
+            return;
+        };
+        if pending.doc >= self.docs.len() {
+            self.pending_close = None;
+            return;
+        }
+        let name = self.docs[pending.doc].title.clone();
+        let body = match pending.target {
+            CloseTarget::Tab(_) => t!("close.body", name = name),
+            CloseTarget::Quit => t!("close.body_quit", name = name),
+        };
+        let mut choice = None;
+        let resp = egui::Modal::new(egui::Id::new("close_prompt")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.strong(t!("close.title").as_ref());
+            ui.add_space(6.0);
+            ui.label(body.as_ref());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(t!("close.save").as_ref()).clicked() {
+                    choice = Some(CloseChoice::Save);
+                }
+                if ui.button(t!("close.discard").as_ref()).clicked() {
+                    choice = Some(CloseChoice::Discard);
+                }
+                if ui.button(t!("close.cancel").as_ref()).clicked() {
+                    choice = Some(CloseChoice::Cancel);
+                }
+            });
+        });
+        // ボタン以外（背景クリック・Esc）はキャンセル扱い。
+        let dismissed = resp.should_close();
+        if let Some(choice) = choice {
+            self.resolve_close(ctx, choice);
+        } else if dismissed {
+            self.resolve_close(ctx, CloseChoice::Cancel);
+        }
     }
 
     /// アクティブタブの出力コマンド（画像出力・結果出力）を処理順に実行する。
@@ -1122,23 +1388,78 @@ impl TemApp {
         self.status = t!("status.saved_files", names = names.join(", ")).into_owned();
     }
 
-    fn save_history(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(t!("dialogs.filter_history").as_ref(), &["nmjson"])
-            .set_file_name("history.nmjson")
-            .set_title(t!("dialogs.title_save_history").as_ref())
-            .save_file()
-        else {
-            return;
+    /// タブのコマンド履歴をファイルへ書く。「保存」でファイルがまだ無いときは
+    /// 「名前を付けて保存」のダイアログを開く（VS Code と同じ挙動）。
+    /// 保存できたら true（キャンセル・失敗は false）。
+    fn save_doc(&mut self, index: usize, kind: SaveKind) -> bool {
+        if index >= self.docs.len() {
+            return false;
+        }
+        let path = match (kind, self.docs[index].path().map(|p| p.to_path_buf())) {
+            (SaveKind::Save, Some(path)) => path,
+            _ => {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter(t!("dialogs.filter_history").as_ref(), &["nmjson"])
+                    .set_file_name(self.suggested_history_name(index))
+                    .set_title(t!("dialogs.title_save_history").as_ref());
+                if let Some(dir) = self.history_directory(index) {
+                    dialog = dialog.set_directory(dir);
+                }
+                let Some(path) = dialog.save_file() else {
+                    return false;
+                };
+                // 拡張子を付け忘れたときは .nmjson を補う（次回から履歴として開けるように）。
+                with_history_extension(path)
+            }
         };
-        let file = HistoryFile::new(self.doc().commands.iter().cloned().collect());
+        let file = HistoryFile::new(self.docs[index].commands.iter().cloned().collect());
         match file.save(&path) {
             Ok(()) => {
+                // 保存したファイルも「最近使ったファイル」として先頭に置く。
+                self.remember_recent(&path);
+                let doc = &mut self.docs[index];
+                // タブ名は保存したファイル名になる（未保存の間は画像名のまま）。
+                doc.title = file_label(&path);
+                doc.mark_saved(Some(path.clone()));
                 self.error = None;
                 self.status = t!("status.saved_to", path = file_label(&path)).into_owned();
+                true
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
         }
+    }
+
+    /// 「名前を付けて保存」の初期ファイル名。保存済みならその名前、
+    /// 未保存なら読み込んでいる画像の名前から作る。
+    fn suggested_history_name(&self, index: usize) -> String {
+        if let Some(path) = self.docs[index].path() {
+            return file_label(path);
+        }
+        let stem = inserted_image_path(&self.docs[index])
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if stem.is_empty() {
+            "history.nmjson".to_owned()
+        } else {
+            format!("{stem}.nmjson")
+        }
+    }
+
+    /// 「名前を付けて保存」の初期フォルダ。保存先 → 画像のフォルダの順に見る。
+    fn history_directory(&self, index: usize) -> Option<PathBuf> {
+        let doc = &self.docs[index];
+        doc.path()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .or_else(|| {
+                inserted_image_path(doc)
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+            })
     }
 
     /// ファイル関連付け用の .reg を rfd で保存する。実行ファイルのパスは
@@ -1198,52 +1519,44 @@ impl TemApp {
         };
         self.close_dialogs();
 
-        // 画像挿入コマンドを含むので、そのままタブを復元できる。
-        let title = file
-            .commands
-            .iter()
-            .find_map(|c| match &c.command {
-                Command::InsertImage { path } => Some(file_label(path)),
-                _ => None,
-            })
-            .unwrap_or_else(|| file_label(&path));
-
-        let mut doc = Document::new(title);
+        // コマンド履歴（.nmjson）がこのタブのファイルなので、タブ名もその名前にする。
+        let mut doc = Document::new(file_label(&path));
         doc.replace_commands(file.commands);
+        doc.mark_saved(Some(path.clone()));
         doc.view.request_fit();
+        self.remember_recent(&path);
 
-        if self.docs[self.active].is_empty() {
+        if self.active_tab_is_reusable() {
             self.docs[self.active] = doc;
         } else {
             self.docs.push(doc);
             self.active = self.docs.len() - 1;
         }
         self.error = None;
-        self.status = t!("status.history_opened").into_owned();
+        self.status = t!("status.history_opened", name = file_label(&path)).into_owned();
     }
 
-    fn apply_history(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(t!("dialogs.filter_history").as_ref(), &["nmjson"])
-            .set_title(t!("dialogs.title_apply_history").as_ref())
-            .pick_file()
-        else {
+    /// 「最近使ったファイル」に積む。一覧に出すのはコマンド履歴（.nmjson）だけなので、
+    /// 画像などは記録しない。
+    fn remember_recent(&mut self, path: &std::path::Path) {
+        if is_history_file(path) {
+            self.settings.push_recent(path);
+        }
+    }
+
+    /// 最近使ったファイルを開く。一覧はコマンド履歴だけなので、常に履歴として開く。
+    /// 消えているファイルは一覧から外す。
+    fn open_recent(&mut self, index: usize) {
+        let Some(path) = self.settings.recent.get(index).map(PathBuf::from) else {
             return;
         };
-        let file = match HistoryFile::load(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error = Some(e);
-                return;
-            }
-        };
-        self.close_dialogs();
-        // 画像挿入は捨てて、処理だけを今のタブの末尾に足す。
-        let items = file.processing_only();
-        let count = items.len();
-        self.doc_mut().extend_commands(items);
-        self.error = None;
-        self.status = t!("status.added_count", count = count).into_owned();
+        if !is_history_file(&path) || !path.is_file() {
+            self.settings.remove_recent(&path);
+            self.error =
+                Some(t!("status.recent_missing", path = path.to_string_lossy()).into_owned());
+            return;
+        }
+        self.open_history_path(path);
     }
 
     fn export_image(&mut self) {
@@ -1271,16 +1584,26 @@ impl TemApp {
         }
     }
 
-    /// コピー / 貼り付け / 再計算のキーボード操作。
+    /// コピー / 貼り付け / 保存 / 再計算のキーボード操作。
     /// ダイアログの入力欄と取り合わないよう、ダイアログ表示中は拾わない。
     fn handle_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if self.dialog_open() {
+        if self.dialog_open() || self.pending_close.is_some() {
             return;
         }
         const COPY: egui::KeyboardShortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::C);
         const PASTE: egui::KeyboardShortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::V);
+        const SAVE: egui::KeyboardShortcut =
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let save_as = egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::S,
+        );
+        const OPEN: egui::KeyboardShortcut =
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+        const CLOSE_TAB: egui::KeyboardShortcut =
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
         const RECOMPUTE: egui::KeyboardShortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
 
@@ -1289,6 +1612,18 @@ impl TemApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&PASTE)) {
             actions.push(Action::PasteCommands);
+        }
+        // Ctrl+Shift+S を先に見る（Ctrl+S と取り違えないように）。
+        if ctx.input_mut(|i| i.consume_shortcut(&save_as)) {
+            actions.push(Action::SaveAs);
+        } else if ctx.input_mut(|i| i.consume_shortcut(&SAVE)) {
+            actions.push(Action::Save);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
+            actions.push(Action::OpenHistory);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&CLOSE_TAB)) {
+            actions.push(Action::CloseTab(self.active));
         }
         if ctx.input_mut(|i| i.consume_shortcut(&RECOMPUTE)) {
             actions.push(Action::Recompute);
@@ -1339,6 +1674,17 @@ impl eframe::App for TemApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
+
+        // 未保存の変更があるままウィンドウを閉じようとしたら、いったん止めて
+        // 保存するか確認する（確認が済むと `quit_confirmed` でそのまま閉じる）。
+        if !self.quit_confirmed
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.docs.iter().any(|d| d.is_modified())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.begin_close(&ctx, CloseTarget::Quit);
+        }
+
         self.handle_dropped_files(&ctx, &mut actions);
 
         // 測長モード中にタブが切り替わったら、編集を破棄して終了する。
@@ -1471,6 +1817,8 @@ impl eframe::App for TemApp {
         for action in actions {
             self.handle(&ctx, action);
         }
+        // 未保存のまま閉じようとしたときの確認（他のどのウィンドウより手前に出す）。
+        self.ui_close_prompt(&ctx);
     }
 }
 
@@ -1478,6 +1826,67 @@ fn file_label(path: &std::path::Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// タブが読み込んでいる画像のパス（先頭の画像挿入コマンド）。
+fn inserted_image_path(doc: &Document) -> Option<&std::path::Path> {
+    doc.commands.iter().find_map(|c| match &c.command {
+        Command::InsertImage { path } => Some(path.as_path()),
+        _ => None,
+    })
+}
+
+/// 保存先の拡張子を省略したときに .nmjson を補う。
+fn with_history_extension(path: PathBuf) -> PathBuf {
+    if path.extension().is_some() {
+        path
+    } else {
+        path.with_extension("nmjson")
+    }
+}
+
+/// 「最近使ったファイル」の 1 行。ファイル名を通常色、フォルダを弱い色で添える。
+fn recent_label(ui: &Ui, path: &std::path::Path) -> egui::text::LayoutJob {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_default();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &file_label(path),
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
+    if let Some(dir) = path.parent().map(|p| p.to_string_lossy().into_owned())
+        && !dir.is_empty()
+    {
+        job.append(
+            &format!("   {}", shorten_path(&dir, 48)),
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: ui.visuals().weak_text_color(),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// 長いフォルダを末尾側だけ残して短くする（メニューが横に伸びすぎないように）。
+fn shorten_path(dir: &str, max_chars: usize) -> String {
+    let count = dir.chars().count();
+    if count <= max_chars {
+        return dir.to_owned();
+    }
+    let tail: String = dir.chars().skip(count - max_chars).collect();
+    format!("…{tail}")
 }
 
 /// コマンド履歴ファイル（.nmjson）かどうか。
@@ -1498,7 +1907,22 @@ mod i18n_tests {
             rust_i18n::set_locale(locale);
             for key in [
                 "menu.file",
+                "menu.save",
+                "menu.save_as",
+                "menu.save_hover",
+                "menu.recent",
+                "menu.recent_empty",
+                "menu.recent_clear",
                 "menu.association",
+                "tab.close_unsaved_hover",
+                "tab.untitled_hover",
+                "close.title",
+                "close.body",
+                "close.body_quit",
+                "close.save",
+                "close.discard",
+                "close.cancel",
+                "help.save_shortcuts",
                 "panel.row_hover",
                 "help.measure_duplicate",
                 "help.history_files",

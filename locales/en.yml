@@ -4,9 +4,13 @@ app:
 menu:
   file: "File"
   insert_image: "Insert Image..."
-  save_history: "Save Command History..."
+  save: "Save"
+  save_hover: "Overwrites the command history file. Tabs that were never saved ask for a destination"
+  save_as: "Save As..."
   open_history: "Open Command History..."
-  apply_history: "Apply Command History to Current Image..."
+  recent: "Open Recent"
+  recent_empty: "(none)"
+  recent_clear: "Clear Recent Files"
   export_image: "Export Image..."
   settings: "Settings..."
   close_tab: "Close Tab"
@@ -42,8 +46,18 @@ menu:
 
 tab:
   close_hover: "Close tab"
+  close_unsaved_hover: "Unsaved changes. Click to ask whether to save before closing"
+  untitled_hover: "Not saved to a file yet (Ctrl+S to save)"
   insert_hover: "Insert image"
   empty: "(empty)"
+
+close:
+  title: "Unsaved Changes"
+  body: "\"%{name}\" has unsaved changes. Save before closing?"
+  body_quit: "\"%{name}\" has unsaved changes. Save before quitting?"
+  save: "Save"
+  discard: "Don't Save"
+  cancel: "Cancel"
 
 panel:
   dirty_hint: "There are unapplied changes. Press to run the commands and update the display"
@@ -78,9 +92,10 @@ status:
   saved_to: "Saved to %{path}."
   exported_to: "Exported to %{path}."
   export_failed: "Export failed: %{error}"
-  history_opened: "Command history opened."
-  added_count: "Added %{count} processes."
-  drop_here: "Drop to insert image"
+  history_opened: "Opened command history \"%{name}\"."
+  recent_cleared: "Cleared the recent files list."
+  recent_missing: "%{path} was not found and was removed from the list."
+  drop_here: "Drop to open (image / .nmjson)"
 
 dialogs:
   filter_image: "Image"
@@ -90,13 +105,13 @@ dialogs:
   filter_reg: "Registry File"
   title_save_history: "Save Command History"
   title_open_history: "Open Command History"
-  title_apply_history: "Apply Command History to Current Image"
   title_export_image: "Export Image"
 
 help:
   title: "How to Use"
-  drag_drop: "・Drag & drop a file onto the image area to insert the image."
+  drag_drop: "・Drag & drop a file onto the image area: images are inserted as images, and .nmjson files are opened as a command history in a new tab."
   history_files: "・Command histories are saved as .nmjson files (JSON inside). Double-click a .nmjson file or drop it onto the window to open the history (to register the association, see Help → File Association)."
+  save_shortcuts: "・The command history is the file of each tab. Ctrl+S saves (overwrites), Ctrl+Shift+S saves as a new file, and Ctrl+O opens a history. A ● appears to the right of the tab name while there are unsaved changes; closing a tab or the window asks whether to save."
   zoom: "・Mouse wheel zooms in/out (centered on the cursor)."
   pan: "・Right-drag to pan."
   reopen_params: "・Double-click a row in the right-hand list to edit that process's parameters again."
@@ -305,7 +320,7 @@ exp:
   unsupported_ext: "%{path} has an unsupported extension (tif / png / jpg)"
 
 view:
-  drop_hint: "Drag & drop an image here\n(or open one via File → Insert Image)"
+  drop_hint: "Drag & drop an image or .nmjson here\n(or open one via File → Insert Image / Open Command History)"
 
 fonts:
   not_found: "No Japanese font found. Japanese text may not be displayed correctly."

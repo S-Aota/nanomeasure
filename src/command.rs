@@ -270,11 +270,6 @@ impl Command {
         }
     }
 
-    /// 入力画像を必要とするか（`InsertImage` だけが入力なしで動く）。
-    pub fn is_source(&self) -> bool {
-        matches!(self, Self::InsertImage { .. })
-    }
-
     /// このコマンドを適用する。`cache` は同じファイルの再デコードを避けるためのもの。
     pub fn apply(
         &self,
@@ -332,7 +327,7 @@ pub fn load_image(
 }
 
 /// リスト 1 行分。`enabled` を外すとパイプラインから一時的に除外される。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandItem {
     pub enabled: bool,
     pub command: Command,
@@ -374,6 +369,9 @@ impl CommandItem {
 ///   `FitMode`、`FitSign`、`LengthUnit` など）と、フィールドの改名・型変更は
 ///   `unknown variant` / `invalid type` となりファイル全体が開けなくなる。
 ///   列挙値の追加は一方向の非互換になる点に注意する。
+/// - 値の範囲（フィッティング領域の幅・高さ）とグループ参照は、読み込み時に
+///   UI の範囲・既存グループへ補正する（[`HistoryFile::sanitized`]）。
+///   範囲外の値でもファイルは開けるが、保存し直すと補正後の値になる。
 ///
 /// この挙動は `mod tests` の `history_*` / `measure_*` テストで固定している。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -419,23 +417,26 @@ impl HistoryFile {
             )
             .into_owned()
         })?;
-        Ok(file)
+        Ok(file.sanitized())
     }
 
-    /// 別画像へ使い回すため、先頭の画像挿入コマンドを取り除いた処理列を返す。
-    pub fn processing_only(&self) -> Vec<CommandItem> {
-        self.commands
-            .iter()
-            .filter(|c| !c.command.is_source())
-            .cloned()
-            .collect()
+    /// 読み込んだ履歴を、そのまま実行できる状態に直す。測長データの
+    /// フィッティング領域（UI の範囲）とグループ参照を補正する。
+    /// 古い・手で編集されたファイルでも計算が壊れないようにするため。
+    pub fn sanitized(mut self) -> Self {
+        for item in &mut self.commands {
+            if let Command::Measure { data } = &mut item.command {
+                data.sanitize();
+            }
+        }
+        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::measure::ToolKind;
+    use crate::measure::{FIT_LENGTH_MAX, FIT_WIDTH_MIN, ToolKind};
 
     #[test]
     fn scale_command_converts_pixel_length_pair() {
@@ -543,7 +544,6 @@ mod tests {
         }"#;
         let file: HistoryFile = serde_json::from_str(json).expect("version キー付きでも読める");
         assert_eq!(file.commands.len(), 2);
-        assert!(file.processing_only().len() == 1, "画像挿入だけが除かれる");
     }
 
     /// 測長コマンドを含む履歴の JSON ラウンドトリップ。
@@ -756,5 +756,33 @@ mod tests {
             err.contains("nanomeasure_missing_"),
             "パスが含まれる: {err}"
         );
+    }
+
+    /// 読み込んだ履歴は、フィッティング領域を UI の範囲へ丸め、存在しない
+    /// グループ参照を直してから返ること（`HistoryFile::sanitized`）。
+    #[test]
+    fn history_load_sanitizes_values_and_group_refs() {
+        let mut data = MeasureData::default();
+        data.dist_fit1.width_px = 0;
+        data.dist_fit1.length_px = 500;
+        data.active_group = Some(42);
+        let file = HistoryFile::new(vec![CommandItem::new(Command::Measure { data })]);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("nanomeasure_sanitize_{stamp}.nmjson"));
+        file.save(&path).expect("保存できる");
+        let loaded = HistoryFile::load(&path).expect("読み込める");
+        std::fs::remove_file(&path).expect("後始末できる");
+        let Command::Measure { data } = &loaded.commands[0].command else {
+            panic!("Measure に戻る");
+        };
+        assert_eq!(data.dist_fit1.width_px, FIT_WIDTH_MIN, "UI の最小へ丸める");
+        assert_eq!(
+            data.dist_fit1.length_px, FIT_LENGTH_MAX,
+            "UI の最大（100）へ丸める"
+        );
+        assert_eq!(data.active_group, None, "存在しないグループの参照は消える");
     }
 }

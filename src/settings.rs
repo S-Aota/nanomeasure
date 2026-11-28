@@ -5,12 +5,17 @@
 //! あくまで画面表示用の桁数調整で、ファイルへの保存には使わない
 //! （測定結果 JSON やコマンド履歴は元精度の f64 のまま保存する）。
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// eframe storage 内で設定を保存するキー。
 pub const SETTINGS_KEY: &str = "settings";
 
 pub const DEFAULT_LENGTH_DIGITS: u8 = 5;
+
+/// 「最近使ったファイル」に残す上限件数。
+pub const RECENT_LIMIT: usize = 10;
 
 /// UI 言語。保存値は rust-i18n のロケール名（locales/ 以下のファイル名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,13 +99,17 @@ impl Serialize for Language {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 長さ表示の小数点以下桁数（1〜5）。
     pub length_digits: u8,
     /// UI 言語。起動時に `rust_i18n::set_locale` へ反映される。
     pub language: Language,
+    /// 最近開いた（または保存した）コマンド履歴ファイルのパス。新しい順、
+    /// 最大 [`RECENT_LIMIT`] 件。文字列で持つのは、eframe の保存形式 (RON) を
+    /// 素直に往復させるため。
+    pub recent: Vec<String>,
 }
 
 impl Default for Settings {
@@ -108,6 +117,7 @@ impl Default for Settings {
         Self {
             length_digits: DEFAULT_LENGTH_DIGITS,
             language: Language::default(),
+            recent: Vec::new(),
         }
     }
 }
@@ -116,15 +126,54 @@ impl Settings {
     /// 保存ファイルはユーザーが手で書き換えられるので、範囲外の値を直す。
     pub fn sanitized(mut self) -> Self {
         self.length_digits = self.length_digits.clamp(1, 5);
+        // 空文字・重複を落とし、上限件数までに切り詰める。
+        let mut seen: Vec<String> = Vec::new();
+        self.recent.retain(|path| {
+            if path.is_empty() || seen.iter().any(|s| same_path(s, path)) {
+                return false;
+            }
+            seen.push(path.clone());
+            true
+        });
+        self.recent.truncate(RECENT_LIMIT);
         self
+    }
+
+    /// 最近使ったファイルとして先頭へ積む（同じファイルは 1 つに寄せる）。
+    pub fn push_recent(&mut self, path: &Path) {
+        self.remove_recent(path);
+        self.recent.insert(0, path.to_string_lossy().into_owned());
+        self.recent.truncate(RECENT_LIMIT);
+    }
+
+    /// 最近使ったファイルの一覧から除く。
+    pub fn remove_recent(&mut self, path: &Path) {
+        let text = path.to_string_lossy();
+        self.recent.retain(|p| !same_path(p, text.as_ref()));
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recent.clear();
     }
 
     /// eframe storage から読み込む。未保存・読み込み失敗は既定値。
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        storage
+        let mut settings = storage
             .and_then(|s| eframe::get_value::<Self>(s, SETTINGS_KEY))
             .unwrap_or_default()
-            .sanitized()
+            .sanitized();
+        // 消えたファイルは一覧に残さない（存在しない項目をメニューに出さない）。
+        settings.recent.retain(|path| Path::new(path).is_file());
+        settings
+    }
+}
+
+/// パスが同じファイルを指しているか（Windows は大文字小文字を区別しない）。
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
 }
 
@@ -163,9 +212,9 @@ mod tests {
         assert_eq!(Settings::default().length_digits, 5);
         let mut s = Settings::default();
         s.length_digits = 7;
-        assert_eq!(s.sanitized().length_digits, 5);
+        assert_eq!(s.clone().sanitized().length_digits, 5);
         s.length_digits = 0;
-        assert_eq!(s.sanitized().length_digits, 1);
+        assert_eq!(s.clone().sanitized().length_digits, 1);
     }
 
     #[test]
@@ -198,5 +247,57 @@ mod tests {
         let back: Settings = ron::from_str(&ron_text).unwrap();
         assert_eq!(back.language, Language::En);
         assert_eq!(back.length_digits, s.length_digits);
+    }
+
+    /// 最近使ったファイルは新しい順・重複なし・上限ありで積まれること。
+    #[test]
+    fn recent_is_deduped_newest_first_and_capped() {
+        let mut s = Settings::default();
+        for i in 0..(RECENT_LIMIT + 3) {
+            s.push_recent(Path::new(&format!("C:/data/{i}.nmjson")));
+        }
+        assert_eq!(s.recent.len(), RECENT_LIMIT);
+        assert_eq!(s.recent[0], format!("C:/data/{}.nmjson", RECENT_LIMIT + 2));
+
+        // 既にあるファイルを開き直すと、重複せず先頭へ移る。
+        let reopened = format!("C:/data/{}.nmjson", RECENT_LIMIT);
+        s.push_recent(Path::new(&reopened));
+        assert_eq!(s.recent[0], reopened);
+        assert_eq!(s.recent.iter().filter(|p| **p == reopened).count(), 1);
+        assert_eq!(s.recent.len(), RECENT_LIMIT);
+
+        s.remove_recent(Path::new(&reopened));
+        assert!(!s.recent.iter().any(|p| p == &reopened));
+        s.clear_recent();
+        assert!(s.recent.is_empty());
+    }
+
+    /// 手で書き換えられた保存データ（空文字・重複・過多・recent 無し）を直せること。
+    #[test]
+    fn recent_is_sanitized_and_optional() {
+        let s = Settings {
+            recent: vec![
+                String::new(),
+                "C:/a.nmjson".to_owned(),
+                "c:/A.NMJSON".to_owned(), // Windows では同じファイル
+                "C:/b.nmjson".to_owned(),
+            ],
+            ..Settings::default()
+        };
+        let s = s.sanitized();
+        // Windows だけ大文字小文字を同じファイルとして寄せる。
+        let expected: Vec<&str> = if cfg!(windows) {
+            vec!["C:/a.nmjson", "C:/b.nmjson"]
+        } else {
+            vec!["C:/a.nmjson", "c:/A.NMJSON", "C:/b.nmjson"]
+        };
+        assert_eq!(
+            s.recent.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+        // recent キーの無い旧データも読める（既定 = 空）。
+        let old: Settings = ron::from_str(r#"(length_digits:3,language:"ja")"#).unwrap();
+        assert!(old.recent.is_empty());
+        assert_eq!(old.length_digits, 3);
     }
 }
