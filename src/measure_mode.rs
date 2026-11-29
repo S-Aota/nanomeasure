@@ -2,8 +2,9 @@
 //! 画像上のクリックでツールを作成する。
 //!
 //! データは `Command::Measure` へ常にライブ反映される（既存ダイアログと
-//! 同じ方式）。決定で確定、キャンセルは確認を経て破棄。ツール操作は
-//! Ctrl+Z / Ctrl+Shift+Z で undo / redo できる。
+//! 同じ方式）。そのため、モードを閉じるだけなら変更はそのまま残る。
+//! 明示的にキャンセルしたときだけ、確認を経て編集前の状態へ戻す。
+//! ツール操作は Ctrl+Z / Ctrl+Shift+Z で undo / redo できる。
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -456,7 +457,12 @@ impl MeasureMode {
         *self.session.get_mut() = None;
     }
 
-    fn finish(&mut self) {
+    /// 変更を反映したままモードを終了する。データは既に doc へライブ反映
+    /// されているので、ここではセッションの後片付けだけを行う。
+    pub fn commit(&mut self) {
+        if !self.open {
+            return;
+        }
         self.original = None;
         self.open = false;
         self.undo.clear();
@@ -630,6 +636,7 @@ impl MeasureMode {
                 egui::Panel::bottom("measure_confirm_buttons").show(ui, |ui| {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
+                        // 変更は常に反映済みなので、OK は「反映したまま閉じる」。
                         if ui.button(t!("dlg.ok").as_ref()).clicked() {
                             confirmed = true;
                         }
@@ -637,25 +644,18 @@ impl MeasureMode {
                             cancel_requested = true;
                         }
                     });
+                    ui.weak(t!("mm.live_hint").as_ref());
                     ui.add_space(2.0);
                 });
                 self.results_ui(ui, doc, digits);
             });
 
         if confirmed {
-            self.finish();
+            self.commit();
         } else if cancel_requested {
-            // 変更が無ければそのまま破棄してよい。
-            let unchanged = self.original.as_ref().is_some_and(|o| {
-                o == &Command::Measure {
-                    data: self.data.clone(),
-                }
-            });
-            if unchanged {
-                self.revert(doc);
-            } else {
-                self.confirm_cancel = true;
-            }
+            // 変更の有無にかかわらず、破棄してよいかを必ず確認する。
+            self.popup = None;
+            self.confirm_cancel = true;
         }
     }
 
@@ -749,30 +749,29 @@ impl MeasureMode {
         draw_profile_plot(ui, &profile, fit, region);
     }
 
-    /// キャンセルの確認モーダル。
+    /// キャンセルの確認モーダル。変更を破棄してよいかを必ず選ばせる
+    /// （背景の操作はモーダルがブロックする）。
     pub fn show_confirm_modal(&mut self, ctx: &Context, doc: &mut Document) {
         if !self.confirm_cancel || !self.open {
             return;
         }
-        let mut close = false;
         let mut confirmed = false;
-        egui::Window::new(t!("mm.cancel_title").as_ref())
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(t!("mm.cancel_confirm").as_ref());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t!("mm.yes").as_ref()).clicked() {
-                        confirmed = true;
-                        close = true;
-                    }
-                    if ui.button(t!("mm.no").as_ref()).clicked() {
-                        close = true;
-                    }
-                });
+        let mut keep_editing = false;
+        egui::Modal::new(egui::Id::new("measure_cancel_confirm")).show(ctx, |ui| {
+            ui.strong(t!("mm.cancel_title").as_ref());
+            ui.add_space(4.0);
+            ui.label(t!("mm.cancel_confirm").as_ref());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(t!("mm.yes").as_ref()).clicked() {
+                    confirmed = true;
+                }
+                if ui.button(t!("mm.no").as_ref()).clicked() {
+                    keep_editing = true;
+                }
             });
-        if close {
+        });
+        if confirmed || keep_editing {
             self.confirm_cancel = false;
         }
         if confirmed {
@@ -4072,5 +4071,60 @@ mod tests {
             mode.resolve_angle(p1, pt(100.0, 10.0), true, false),
             pt(100.0, 10.0)
         );
+    }
+
+    /// 決定（commit）はライブ反映済みの変更を残し、キャンセル（revert）だけが
+    /// 編集開始時の状態へ戻すこと。
+    #[test]
+    fn commit_keeps_changes_and_revert_discards_them() {
+        // 新規作成: キャンセルは追加したコマンドごと取り除く。
+        let mut doc = Document::new("t");
+        let mut mode = MeasureMode::default();
+        mode.open_new(&mut doc, 0);
+        assert_eq!(doc.commands.len(), 1);
+        mode.mutate(&mut doc, |d| d.prefs.snap = false);
+        assert!(!mode.data.prefs.snap);
+        mode.revert(&mut doc);
+        assert!(!mode.open);
+        assert!(doc.commands.is_empty(), "新規分はキャンセルで消える");
+
+        // 新規作成: 決定はコマンドと変更を残す。
+        mode.open_new(&mut doc, 0);
+        mode.mutate(&mut doc, |d| d.prefs.snap = false);
+        mode.commit();
+        assert!(!mode.open);
+        assert_eq!(doc.commands.len(), 1);
+        let Command::Measure { data } = &doc.commands.get(0).expect("Measure のみ").command
+        else {
+            panic!("Measure のはず");
+        };
+        assert!(!data.prefs.snap, "決定した変更は残る");
+
+        // 既存編集: キャンセルは元のデータへ戻す。
+        let mut doc = Document::new("t");
+        doc.push_command(Command::Measure {
+            data: MeasureData::default(),
+        });
+        let mut mode = MeasureMode::default();
+        mode.open_edit(&mut doc, 0, 0);
+        mode.mutate(&mut doc, |d| d.prefs.snap = false);
+        mode.revert(&mut doc);
+        assert!(!mode.open);
+        let Command::Measure { data } = &doc.commands.get(0).expect("Measure のみ").command
+        else {
+            panic!("Measure のはず");
+        };
+        assert!(data.prefs.snap, "キャンセルで編集前の値に戻る");
+
+        // 既存編集: 決定は変更を残す。
+        let mut mode = MeasureMode::default();
+        mode.open_edit(&mut doc, 0, 0);
+        mode.mutate(&mut doc, |d| d.prefs.snap = false);
+        mode.commit();
+        let Command::Measure { data } = &doc.commands.get(0).expect("Measure のみ").command
+        else {
+            panic!("Measure のはず");
+        };
+        assert!(!data.prefs.snap, "決定した変更は残る");
     }
 }

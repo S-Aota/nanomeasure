@@ -230,10 +230,14 @@ impl TemApp {
                         } else {
                             for (i, entry) in self.settings.recent.iter().enumerate() {
                                 let path = std::path::Path::new(entry);
-                                // ファイル名＋フォルダを 1 行で出し、全体はツールチップで見せる。
+                                // パスは 1 行で出し、全体はツールチップで見せる。
+                                // 折り返すとファイル名が読みにくいので折り返さない。
                                 let label = recent_label(ui, path);
                                 if ui
-                                    .button(label)
+                                    .add(
+                                        egui::Button::new(label)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
                                     .on_hover_text(path.to_string_lossy())
                                     .clicked()
                                 {
@@ -481,9 +485,9 @@ impl TemApp {
                         };
                         let tab = ui.selectable_label(selected, title).on_hover_text(hover);
                         if tab.clicked() && !selected {
-                            // コマンド編集中（ダイアログ・測長モード）は切り替えない。
-                            // 警告を出して操作を無効化する。
-                            if self.dialog_open() {
+                            // 他のコマンド編集中は切り替えない（警告を出して操作を無効化）。
+                            // 測長モードは変更が逐次反映されるので、切り替えて閉じてよい。
+                            if self.dialog_open() && !self.measure_mode.open {
                                 self.tab_switch_warning = Some(i);
                             } else {
                                 actions.push(Action::SwitchTab(i));
@@ -1044,10 +1048,16 @@ impl TemApp {
             Action::ExportImage => self.export_image(),
             Action::SwitchTab(i) => {
                 // ダイアログ・測長モードは開いたタブのコマンド添字を持つので、
-                // 切り替える前に（元のタブで）破棄して閉じる。
+                // 切り替える前に（元のタブで）閉じる。測長モードの変更は
+                // ライブ反映済みなので、ここで破棄せずそのまま残す。
+                let measure_was_open = self.measure_mode.open;
                 if self.dialog_open() {
                     self.close_dialogs();
-                    self.status = t!("status.tab_switched_discard").into_owned();
+                    self.status = if measure_was_open {
+                        t!("status.measure_mode_ended").into_owned()
+                    } else {
+                        t!("status.tab_switched_discard").into_owned()
+                    };
                 }
                 self.active = i.min(self.docs.len() - 1);
             }
@@ -1056,9 +1066,8 @@ impl TemApp {
         }
     }
 
-    /// 開いているダイアログ・測長モードを破棄して閉じる。プレビュー用に
-    /// 書き換えていた値は元に戻し、その状態で計算し直しておく（閉じた後は
-    /// 自動計算されないため、戻した値が表示に反映されないまま残らないように）。
+    /// 開いているダイアログ・測長モードを閉じる。測長モードの変更は既定で
+    /// 反映済みなので破棄しない（明示的なキャンセルのときだけ戻す）。
     fn close_dialogs(&mut self) {
         let was_open = self.dialog_open();
         self.scale_dialog.open = false;
@@ -1067,16 +1076,14 @@ impl TemApp {
         self.filter_dialog.open = false;
         self.export_dialog.open = false;
         self.export_result_dialog.open = false;
-        // 測長モードも編集中のダイアログと同様に閉じる（コマンド構造の
-        // 変更操作と競合しないように、破棄して終了する）。
+        // 測長モードは開いたタブのコマンド添字を持つので、コマンド構造を
+        // 変更する操作の前に閉じる。変更は反映済みなのでそのまま残す。
         if self.measure_mode.open {
             let tab = self.measure_mode.tab;
+            self.measure_mode.commit();
             if tab < self.docs.len() {
-                self.measure_mode.revert(&mut self.docs[tab]);
-                // タブ切り替えで閉じる場合は、編集していたタブの方を戻す。
+                // 確定後の値をタブの表示へ反映しておく。
                 self.docs[tab].recompute(&mut self.cache);
-            } else {
-                self.measure_mode.open = false;
             }
         }
         if was_open {
@@ -1687,7 +1694,7 @@ impl eframe::App for TemApp {
 
         self.handle_dropped_files(&ctx, &mut actions);
 
-        // 測長モード中にタブが切り替わったら、編集を破棄して終了する。
+        // 測長モード中にタブが切り替わったら、変更を反映したまま終了する。
         if self.measure_mode.open && self.measure_mode.tab != self.active {
             self.close_dialogs();
             self.status = t!("status.measure_mode_ended").into_owned();
@@ -1845,7 +1852,9 @@ fn with_history_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-/// 「最近使ったファイル」の 1 行。ファイル名を通常色、フォルダを弱い色で添える。
+/// 「最近使ったファイル」の 1 行。フルパスを 1 行で出し、幅に収まらない
+/// ときはファイル名を残してフォルダ部分の途中を省略する。ファイル名は
+/// 通常色、フォルダは弱い色で添える。全体はツールチップで見せる。
 fn recent_label(ui: &Ui, path: &std::path::Path) -> egui::text::LayoutJob {
     let font = ui
         .style()
@@ -1853,40 +1862,97 @@ fn recent_label(ui: &Ui, path: &std::path::Path) -> egui::text::LayoutJob {
         .get(&egui::TextStyle::Body)
         .cloned()
         .unwrap_or_default();
+    let full = path.to_string_lossy();
+    let (dir, name) = split_recent_path(&full);
+    let max_width = (ui.ctx().content_rect().width() - 140.0).clamp(220.0, 820.0);
+    let display = elide_middle_path(dir, name, max_width, |text| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    });
+
     let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &file_label(path),
-        0.0,
-        egui::TextFormat {
-            font_id: font.clone(),
-            color: ui.visuals().text_color(),
-            ..Default::default()
-        },
-    );
-    if let Some(dir) = path.parent().map(|p| p.to_string_lossy().into_owned())
-        && !dir.is_empty()
-    {
+    // `display` は必ず `name` で終わるので、ファイル名だけ通常色にする。
+    let split = display.len().saturating_sub(name.len());
+    let (dir_part, name_part) = display.split_at(split);
+    if !dir_part.is_empty() {
         job.append(
-            &format!("   {}", shorten_path(&dir, 48)),
+            dir_part,
             0.0,
             egui::TextFormat {
-                font_id: font,
+                font_id: font.clone(),
                 color: ui.visuals().weak_text_color(),
                 ..Default::default()
             },
         );
     }
+    job.append(
+        name_part,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
     job
 }
 
-/// 長いフォルダを末尾側だけ残して短くする（メニューが横に伸びすぎないように）。
-fn shorten_path(dir: &str, max_chars: usize) -> String {
-    let count = dir.chars().count();
-    if count <= max_chars {
-        return dir.to_owned();
+/// パス文字列を「フォルダ（末尾の区切りを含む）」と「ファイル名」に分ける。
+/// 区切りが無ければ全体をファイル名として扱う。
+fn split_recent_path(full: &str) -> (&str, &str) {
+    match full.rfind(['\\', '/']) {
+        Some(i) if i + 1 < full.len() => full.split_at(i + 1),
+        _ => ("", full),
     }
-    let tail: String = dir.chars().skip(count - max_chars).collect();
-    format!("…{tail}")
+}
+
+/// フォルダ部分だけを途中省略し、ファイル名は必ず末尾に残す。
+/// `measure` は描画幅を返す（テストでは文字数から計算した幅を渡す）。
+fn elide_middle_path(
+    dir: &str,
+    name: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    let full = format!("{dir}{name}");
+    if measure(&full) <= max_width {
+        return full;
+    }
+    let dir_chars: Vec<char> = dir.chars().collect();
+    if dir_chars.is_empty() {
+        return full;
+    }
+
+    let build = |keep: usize| -> String {
+        let head_len = keep / 2;
+        let tail_len = keep - head_len;
+        if keep == 0 {
+            return format!("…{name}");
+        }
+        let head: String = dir_chars[..head_len].iter().collect();
+        let tail: String = dir_chars[dir_chars.len() - tail_len..].iter().collect();
+        format!("{head}…{tail}{name}")
+    };
+
+    // 省略記号を付けてもファイル名が入らないほど狭い場合は、ファイル名を優先。
+    if measure(&build(0)) > max_width {
+        return name.to_owned();
+    }
+
+    // 幅に収まる最大の「残す文字数」を探す。build(0) は収まることが分かっている。
+    let mut lo = 0usize;
+    let mut hi = dir_chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if measure(&build(mid)) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
 }
 
 /// コマンド履歴ファイル（.nmjson）かどうか。
@@ -1975,5 +2041,53 @@ mod i18n_tests {
         assert!(!super::is_history_file(std::path::Path::new("a.json")));
         assert!(!super::is_history_file(std::path::Path::new("a.tif")));
         assert!(!super::is_history_file(std::path::Path::new("noext")));
+    }
+}
+
+#[cfg(test)]
+mod recent_path_tests {
+    use super::{elide_middle_path, split_recent_path};
+
+    /// テスト用の描画幅（1 文字 = 10 px）。
+    fn width(text: &str) -> f32 {
+        text.chars().count() as f32 * 10.0
+    }
+
+    /// 最後の区切りでフォルダとファイル名に分かれること。
+    #[test]
+    fn path_splits_at_last_separator() {
+        assert_eq!(
+            split_recent_path(r"C:\Users\me\sample.nmjson"),
+            (r"C:\Users\me\", "sample.nmjson")
+        );
+        assert_eq!(
+            split_recent_path("C:/Users/me/sample.nmjson"),
+            ("C:/Users/me/", "sample.nmjson")
+        );
+        // 区切りが無ければ全体がファイル名。
+        assert_eq!(split_recent_path("sample.nmjson"), ("", "sample.nmjson"));
+    }
+
+    /// 幅に収まるときはフルパスのまま、収まらないときはフォルダの途中を
+    /// 省略し、ファイル名は必ず残ること。
+    #[test]
+    fn middle_elision_keeps_file_name_and_fits_width() {
+        let dir = r"C:\Users\hoge2\Documents\code\rust\nanomeasure\testdata\";
+        let name = "sample.nmjson";
+        let full = format!("{dir}{name}");
+
+        // 余裕があれば省略しない。
+        assert_eq!(elide_middle_path(dir, name, 2000.0, width), full);
+
+        // 中途半端な幅では、収まりつつファイル名が残る。
+        let out = elide_middle_path(dir, name, 300.0, width);
+        assert!(width(&out) <= 300.0, "{out}");
+        assert!(out.ends_with(name), "{out}");
+        assert!(out.contains('…'), "{out}");
+        assert!(full != out);
+
+        // ファイル名だけで幅を超える場合は、省略記号を付けずファイル名を優先。
+        let out = elide_middle_path(dir, name, width(name) + 5.0, width);
+        assert_eq!(out, name);
     }
 }

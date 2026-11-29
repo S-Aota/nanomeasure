@@ -201,15 +201,22 @@ impl MeasureGroup {
     }
 }
 
-/// 測長モードの設定。デフォルトはすべて左側の選択（複製のみ右側）。
+/// 測長モードの設定。既定は角度 4 方向・スナップ on・複製そのまま。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasurePreferences {
     pub angle: AngleMode,
+    /// スナップの既定は on。キーを欠く古い/手編集のデータも on で読む。
+    #[serde(default = "default_snap")]
     pub snap: bool,
     /// 複製（直線複製・Ctrl+ドラッグ）した測長の入れ先グループ。
     /// 既定は「そのまま」（複製元のグループ）。
     #[serde(default = "default_duplicate_mode")]
     pub duplicate: GroupMode,
+}
+
+/// スナップ設定の既定値（on）。
+fn default_snap() -> bool {
+    true
 }
 
 /// 複製設定の既定値（そのまま）。
@@ -221,7 +228,7 @@ impl Default for MeasurePreferences {
     fn default() -> Self {
         Self {
             angle: AngleMode::FourDir,
-            snap: false,
+            snap: true,
             duplicate: GroupMode::Keep,
         }
     }
@@ -1637,7 +1644,8 @@ mod tests {
     // なるので、どのキーが必須でどれが既定値か・既定値が何かをここで固定する。
 
     /// 必須キーをすべて持つ `MeasureData` の JSON（ツール無し。
-    /// `active_group` / `link_fit` / `prefs.duplicate` は省略してある）。
+    /// `active_group` / `link_fit` / `prefs.duplicate` は省略してあり、
+    /// `prefs.snap` は明示的な false を入れてある）。
     const MEASURE_REQUIRED: &str = r#"{
     "prefs": {"angle": "four_dir", "snap": false},
     "groups": [],
@@ -1680,7 +1688,15 @@ mod tests {
             !data.link_fit,
             "link_fit の serde 既定は false（Default::default() の true とは別）"
         );
+        assert!(!data.prefs.snap, "明示された snap: false はそのまま");
         assert_eq!(data.prefs.duplicate, GroupMode::Keep, "複製は「そのまま」");
+
+        // snap キーが無いデータは on で読む（旧データ・手編集データ）。
+        let no_snap = MEASURE_REQUIRED.replace(", \"snap\": false", "");
+        let old: MeasureData = serde_json::from_str(&no_snap).expect("snap は省略できる");
+        assert!(old.prefs.snap, "snap の serde 既定は on");
+        assert!(MeasurePreferences::default().snap, "新規データの既定も on");
+
         assert!(MeasureData::default().link_fit, "新規データは link 有効");
         assert_eq!(GroupMode::default(), GroupMode::NewGroup);
     }
