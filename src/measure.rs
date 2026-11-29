@@ -77,7 +77,7 @@ impl Div<f64> for Pt2 {
 }
 
 /// 端点の自動フィッティングの方式。
-/// 1=Off / 2=Gaussian / 3=DerivativeGaussian。ピークの符号は `FitSign` で別に持つ。
+/// 1=Off / 2=Gaussian / 3=GaussianCdf。ピークの符号は `FitSign` で別に持つ。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitMode {
@@ -86,20 +86,27 @@ pub enum FitMode {
     Off,
     /// ガウシアン分布でフィッティング（明暗の境界線の検出）。
     Gaussian,
-    /// プロファイルの微分（輝度のステップ）にガウシアンをフィッティング。
-    DerivativeGaussian,
+    /// ガウス CDF（誤差関数）でフィッティング（明暗のステップの検出）。
+    ///
+    /// 旧バージョンの `derivative_gaussian`（微分してからガウシアンを
+    /// フィッティング）を置き換えたもの。旧ファイルを開けるよう、serde の
+    /// 読み込み時だけ旧名を別名として受け付ける（書き出しは新しい名前）。
+    #[serde(alias = "derivative_gaussian")]
+    GaussianCdf,
 }
 
-/// フィッティングの振幅符号制約（ガウシアン・微分ガウシアン共通）。
+/// フィッティングの振幅符号制約（ガウシアン・ガウス CDF 共通）。
+/// ガウス CDF では振幅 = ステップ高さなので、Positive が上るステップ、
+/// Negative が下るステップに対応する。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitSign {
-    /// 正負どちらのピークにもフィットできる。
+    /// 正負どちらのピーク/ステップにもフィットできる。
     #[default]
     Any,
-    /// 正のピーク（振幅 > 0）のみ。
+    /// 正のピーク/上るステップ（振幅 > 0）のみ。
     Positive,
-    /// 負のピーク（振幅 < 0）のみ。
+    /// 負のピーク/下るステップ（振幅 < 0）のみ。
     Negative,
 }
 
@@ -147,7 +154,7 @@ pub const FIT_LENGTH_MAX: u32 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FitSettings {
     pub mode: FitMode,
-    /// 振幅の符号制約。モード 2/3（ガウシアン・微分ガウシアン）共通。
+    /// 振幅の符号制約。モード 2/3（ガウシアン・ガウス CDF）共通。
     #[serde(default)]
     pub sign: FitSign,
     /// 検出領域の横長さ（平均方向、ノイズ軽減）。UI の範囲は 1..=20。
@@ -169,8 +176,8 @@ impl Default for FitSettings {
 
 impl FitSettings {
     /// UI の範囲外の値を丸める。外部で編集されたファイルを読んでも計算が
-    /// 壊れないようにするため（幅 0 は平均で 0 除算になり、微分ガウシアンの
-    /// フィッティングが NaN でパニックする）。
+    /// 壊れないようにするため（幅 0 は平均で 0 除算になり、フィッティングが
+    /// NaN でパニックする）。
     pub fn sanitize(&mut self) {
         self.width_px = self.width_px.clamp(FIT_WIDTH_MIN, FIT_WIDTH_MAX);
         self.length_px = self.length_px.clamp(FIT_LENGTH_MIN, FIT_LENGTH_MAX);
@@ -1214,7 +1221,7 @@ mod tests {
         let g = data.group_for_new_measurement(ToolKind::Distance);
         // 線方向は水平（二点目が右）。エッジから 1 px ずらして置く。
         let fit = FitSettings {
-            mode: FitMode::DerivativeGaussian,
+            mode: FitMode::GaussianCdf,
             sign: FitSign::Any,
             width_px: 11,
             length_px: 41,
@@ -1264,7 +1271,7 @@ mod tests {
         let mut data = MeasureData::default();
         let g = data.group_for_new_measurement(ToolKind::Distance);
         let fit = FitSettings {
-            mode: FitMode::DerivativeGaussian,
+            mode: FitMode::GaussianCdf,
             sign: FitSign::Positive,
             width_px: 11,
             length_px: 41,
@@ -1477,7 +1484,7 @@ mod tests {
         let mut data = MeasureData::default();
         let g = data.group_for_new_measurement(ToolKind::Distance);
         let too_small = FitSettings {
-            mode: FitMode::DerivativeGaussian,
+            mode: FitMode::GaussianCdf,
             sign: FitSign::Any,
             width_px: 0,
             length_px: 0,
@@ -1697,6 +1704,20 @@ mod tests {
             err.to_string().contains("unknown variant `lorentzian`"),
             "{err}"
         );
+    }
+
+    /// 旧バージョンのフィット方式 `derivative_gaussian`（微分してから
+    /// ガウシアン）は、置き換え後の `gaussian_cdf` として読み込む。
+    /// 保存し直すと新しい名前になる。
+    #[test]
+    fn derivative_gaussian_mode_loads_as_gaussian_cdf() {
+        let fit: FitSettings = serde_json::from_str(
+            r#"{"mode": "derivative_gaussian", "width_px": 11, "length_px": 31}"#,
+        )
+        .expect("旧方式を読める");
+        assert_eq!(fit.mode, FitMode::GaussianCdf);
+        let saved = serde_json::to_string(&fit).unwrap();
+        assert!(saved.contains("\"gaussian_cdf\""), "{saved}");
     }
 
     /// 未知のツール種類は無視できず、ファイル全体が読めなくなること。

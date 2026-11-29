@@ -55,7 +55,7 @@ pub(crate) const COLOR_GUIDE: Color32 = Color32::from_rgb(175, 90, 235);
 /// フィッティング領域の枠。フィッティング設定 1〜3 に合わせて色を変える。
 pub(crate) const COLOR_REGION_OFF: Color32 = Color32::from_rgb(240, 160, 60); // 1: オレンジ
 pub(crate) const COLOR_REGION_GAUSSIAN: Color32 = Color32::from_rgb(90, 180, 240); // 2: 水色
-pub(crate) const COLOR_REGION_DERIV: Color32 = Color32::from_rgb(150, 220, 90); // 3: 黄緑
+pub(crate) const COLOR_REGION_CDF: Color32 = Color32::from_rgb(150, 220, 90); // 3: 黄緑
 /// 作成中・選択中の一時表示（橙）。
 const COLOR_IN_PROGRESS: Color32 = Color32::from_rgb(255, 150, 60);
 /// 範囲選択の枠線（水色）。
@@ -65,7 +65,7 @@ pub(crate) fn region_color(mode: FitMode) -> Color32 {
     match mode {
         FitMode::Off => COLOR_REGION_OFF,
         FitMode::Gaussian => COLOR_REGION_GAUSSIAN,
-        FitMode::DerivativeGaussian => COLOR_REGION_DERIV,
+        FitMode::GaussianCdf => COLOR_REGION_CDF,
     }
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn region_color(mode: FitMode) -> Color32 {
 /// （0: -fit 側の辺, 1: +avg 側, 2: +fit 側, 3: -avg 側。辺 1/3 が
 /// フィッティング方向に走る）。
 /// ガウシアン系はフィッティング方向に走る辺を符号で明/暗にし、
-/// 微分系は輝度が高くなる側の辺を明るく、逆の辺を暗くする。
+/// CDF 系は輝度が高くなる側の辺を明るく、逆の辺を暗くする。
 pub(crate) fn region_edge_colors(mode: FitMode, sign: FitSign) -> [Color32; 4] {
     let base = region_color(mode);
     let bright = base.gamma_multiply(1.6);
@@ -82,9 +82,9 @@ pub(crate) fn region_edge_colors(mode: FitMode, sign: FitSign) -> [Color32; 4] {
         (FitMode::Off, _) | (_, FitSign::Any) => [base; 4],
         (FitMode::Gaussian, FitSign::Positive) => [base, bright, base, bright],
         (FitMode::Gaussian, FitSign::Negative) => [base, dark, base, dark],
-        // 微分の正 = fit 方向に輝度が上がる = +fit 側の辺（2）が明るい。
-        (FitMode::DerivativeGaussian, FitSign::Positive) => [dark, base, bright, base],
-        (FitMode::DerivativeGaussian, FitSign::Negative) => [bright, base, dark, base],
+        // CDF の正 = fit 方向に輝度が上がる = +fit 側の辺（2）が明るい。
+        (FitMode::GaussianCdf, FitSign::Positive) => [dark, base, bright, base],
+        (FitMode::GaussianCdf, FitSign::Negative) => [bright, base, dark, base],
     }
 }
 
@@ -720,8 +720,8 @@ impl MeasureMode {
         self.handle_fit_outcome(doc, outcome);
     }
 
-    /// ポップアップ下部のフィッティング確認プロット。輝度プロファイル
-    /// （微分モードはその微分）を灰線、フィット曲線を橙線で描く。
+    /// ポップアップ下部のフィッティング確認プロット。輝度プロファイルを
+    /// 灰線、フィット曲線を橙線で描く。
     /// フィッティングなしのモードではクリック位置（領域の中心）に縦線を引く。
     fn fit_plot_ui(&self, ui: &mut Ui, doc: &Document, target: FitPopupTarget) {
         let Some(img) = doc.input_to(self.index).map(|f| f.image.clone()) else {
@@ -1415,7 +1415,7 @@ fn fit_settings_ui(ui: &mut Ui, settings: &mut FitSettings) -> FitUiOutcome {
     for (label, mode) in [
         (t!("mm.fit_off").as_ref(), FitMode::Off),
         (t!("mm.fit_peak").as_ref(), FitMode::Gaussian),
-        (t!("mm.fit_step").as_ref(), FitMode::DerivativeGaussian),
+        (t!("mm.fit_step").as_ref(), FitMode::GaussianCdf),
     ] {
         ui.horizontal(|ui| {
             if ui.radio_value(&mut settings.mode, mode, label).changed() {
@@ -1453,12 +1453,7 @@ fn fit_settings_ui(ui: &mut Ui, settings: &mut FitSettings) -> FitUiOutcome {
 /// フィッティングなしのモードではクリック位置（= 領域の中心）に縦線を引く。
 fn draw_profile_plot(ui: &mut Ui, profile: &[f64], fit: Option<GaussFit>, region: &FitRegion) {
     let n = profile.len();
-    let label = if region.mode == FitMode::DerivativeGaussian {
-        t!("mm.plot_derivative")
-    } else {
-        t!("mm.plot_intensity")
-    };
-    ui.label(egui::RichText::new(label).small().weak());
+    ui.label(egui::RichText::new(t!("mm.plot_intensity")).small().weak());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(360.0, 100.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, Color32::from_gray(28));
@@ -1489,25 +1484,20 @@ fn draw_profile_plot(ui: &mut Ui, profile: &[f64], fit: Option<GaussFit>, region
         Stroke::new(1.5, Color32::from_gray(170)),
     ));
 
-    // フィット曲線（橙）とフィット中心の点。
+    // フィット曲線（橙）とフィット中心の点。モデル（ガウシアン/CDF）は
+    // `GaussFit::value` が切り替える。
     if let Some(f) = fit {
         let points: Vec<Pos2> = (0..n)
             .map(|i| {
                 let xi = i as f64;
-                let v = f.amplitude * (-((xi - f.mu).powi(2)) / (2.0 * f.sigma * f.sigma)).exp()
-                    + f.baseline;
-                Pos2::new(x(xi), y(v))
+                Pos2::new(x(xi), y(f.value(xi)))
             })
             .collect();
         painter.add(egui::Shape::line(
             points,
             Stroke::new(1.5, COLOR_IN_PROGRESS),
         ));
-        painter.circle_filled(
-            Pos2::new(x(f.mu), y(f.amplitude + f.baseline)),
-            2.5,
-            COLOR_IN_PROGRESS,
-        );
+        painter.circle_filled(Pos2::new(x(f.mu), y(f.value(f.mu))), 2.5, COLOR_IN_PROGRESS);
     }
 
     // フィッティングなしのモード: クリック位置 = 領域の中心 =

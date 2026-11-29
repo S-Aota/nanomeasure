@@ -18,6 +18,8 @@ serde_json = { version = "1.0.151", features = ["preserve_order"] }
 rayon = "1.12.0"
 rust-i18n = "4.2.2"
 chrono = "0.4.41"
+# ガウス CDF（erfc）を計算するため。
+libm = "0.2.16"
 
 [dev-dependencies]
 # settings.rs のテストで eframe の persistence 形式 (RON) の往復を確かめるため。

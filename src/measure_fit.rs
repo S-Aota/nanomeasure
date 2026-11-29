@@ -2,11 +2,24 @@
 //!
 //! 端点を中心とする傾き付き長方形領域から画素をサンプリングし（元画像と
 //! 同じ解像度、はみ出しは最外周の画素値で padding）、平均方向に平均した
-//! 1 次元プロファイルへガウシアン（またはその微分）を当てはめる。
-//! 依存クレートを増やさないため、Levenberg-Marquardt は自前の小さな実装。
+//! 1 次元プロファイルへガウシアン（ピーク）またはガウス CDF（ステップ）を
+//! 当てはめる。ガウス CDF は `libm` の相補誤差関数 `erfc` で計算する。
+//! Levenberg-Marquardt は自前の小さな実装。
+//!
+//! 幅パラメータ σ が負にならないよう、フィッティングの内部では log σ を
+//! 未知数として扱い、結果を σ に戻して返す。
 
 use crate::gray::Gray16;
 use crate::measure::{FitMode, FitSettings, FitSign, Pt2};
+
+/// フィッティングのモデル。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitModel {
+    /// ガウシアン分布（明るい/暗いピーク）。
+    Gaussian,
+    /// ガウス CDF（明暗のステップ）`B + A·Φ((x−μ)/σ)`。
+    GaussianCdf,
+}
 
 /// フィッティング領域。中心 `center` に、`fit_axis`（縦 = フィッティング
 /// 方向）とそれに直交する `avg_axis`（横 = 平均方向）を持つ。
@@ -75,51 +88,160 @@ pub fn extract_profile(img: &Gray16, region: &FitRegion) -> Vec<f64> {
         .collect()
 }
 
-/// ガウシアンフィットの結果。
+/// ガウスフィットの結果。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussFit {
-    /// ピーク中心（サブピクセル）。
+    /// ピーク/ステップ中心（サブピクセル）。
     pub mu: f64,
     pub sigma: f64,
+    /// ガウシアンのピーク高さ、または CDF のステップ高さ。
     pub amplitude: f64,
     pub baseline: f64,
+    /// 当てはめたモデル（プロットで曲線を描くときに使う）。
+    pub model: FitModel,
 }
 
-/// プロファイルの中心差分（境界は片側差分）。
-fn derivative(profile: &[f64]) -> Vec<f64> {
-    let n = profile.len();
-    if n < 2 {
-        return vec![0.0; n];
-    }
-    (0..n)
-        .map(|i| {
-            if i == 0 {
-                profile[1] - profile[0]
-            } else if i == n - 1 {
-                profile[n - 1] - profile[n - 2]
-            } else {
-                (profile[i + 1] - profile[i - 1]) * 0.5
+impl GaussFit {
+    /// フィット曲線の値 f(x)。
+    pub fn value(&self, x: f64) -> f64 {
+        match self.model {
+            FitModel::Gaussian => {
+                self.baseline
+                    + self.amplitude
+                        * (-((x - self.mu).powi(2)) / (2.0 * self.sigma * self.sigma)).exp()
             }
-        })
-        .collect()
+            FitModel::GaussianCdf => {
+                self.baseline + self.amplitude * normal_cdf((x - self.mu) / self.sigma)
+            }
+        }
+    }
+}
+
+impl FitModel {
+    /// 曲線の値 f(x)。`a` は実振幅 A。
+    fn value(self, x: f64, a: f64, mu: f64, sigma: f64, b: f64) -> f64 {
+        match self {
+            FitModel::Gaussian => b + a * (-((x - mu).powi(2)) / (2.0 * sigma * sigma)).exp(),
+            FitModel::GaussianCdf => b + a * normal_cdf((x - mu) / sigma),
+        }
+    }
+
+    /// f(x) と、内部パラメータ [A, μ, log σ, B] に関する偏微分。
+    /// A は実振幅（符号制約がある場合も呼び出し側で実振幅に直して渡す）。
+    fn value_and_jacobian(self, x: f64, a: f64, mu: f64, sigma: f64, b: f64) -> (f64, [f64; 4]) {
+        match self {
+            FitModel::Gaussian => {
+                let d = x - mu;
+                let e = (-(d * d) / (2.0 * sigma * sigma)).exp();
+                (
+                    a * e + b,
+                    [
+                        e,                               // dA
+                        a * e * d / (sigma * sigma),     // dμ
+                        a * e * d * d / (sigma * sigma), // d log σ
+                        1.0,                             // dB
+                    ],
+                )
+            }
+            FitModel::GaussianCdf => {
+                let z = (x - mu) / sigma;
+                let cdf = normal_cdf(z);
+                let phi = normal_pdf(z);
+                (
+                    b + a * cdf,
+                    [
+                        cdf,              // dA
+                        -a * phi / sigma, // dμ
+                        -a * phi * z,     // d log σ
+                        1.0,              // dB
+                    ],
+                )
+            }
+        }
+    }
+}
+
+/// 標準正規分布の累積分布関数 Φ(z) = erfc(−z/√2) / 2。
+fn normal_cdf(z: f64) -> f64 {
+    0.5 * libm::erfc(-z * std::f64::consts::FRAC_1_SQRT_2)
+}
+
+/// 標準正規分布の確率密度関数 φ(z)。
+fn normal_pdf(z: f64) -> f64 {
+    (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
 /// `f(x) = A·exp(−(x−μ)²/(2σ²)) + B` をプロファイルへ当てはめる
 /// （Levenberg-Marquardt）。失敗（平坦・発散・振幅不足）なら None。
 /// `sign` は振幅係数 A の符号制約（Positive なら正のピークのみ等）。
 pub fn fit_gaussian(profile: &[f64], sign: FitSign) -> Option<GaussFit> {
+    fit_model(profile, sign, FitModel::Gaussian)
+}
+
+/// `f(x) = B + A·Φ((x−μ)/σ)`（ガウス CDF）をプロファイルへ当てはめ、
+/// 輝度のステップ位置を求める。微分してからフィッティングするのではなく、
+/// プロファイルをそのまま CDF へ当てはめる。
+/// `sign` は A の符号制約（Positive なら上るステップのみ等）。
+pub fn fit_gaussian_cdf(profile: &[f64], sign: FitSign) -> Option<GaussFit> {
+    fit_model(profile, sign, FitModel::GaussianCdf)
+}
+
+/// モデル共通のフィッティング本体。
+fn fit_model(profile: &[f64], sign: FitSign, model: FitModel) -> Option<GaussFit> {
     let n = profile.len();
     if n < 3 {
         return None;
     }
     let min = profile.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = profile.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if max - min < 1e-6 {
+    let range = max - min;
+    if range < 1e-6 {
         return None;
     }
 
-    // 初期値: ベースラインは両端平均、ピークはベースラインからの
-    // ずれが符号制約に沿って最大の位置（近傍で重心補正）。
+    // 内部パラメータは [A（符号制約時は c）, μ, log σ, B]。
+    let mut params = match model {
+        FitModel::Gaussian => gaussian_initial(profile, sign),
+        FitModel::GaussianCdf => gaussian_cdf_initial(profile, sign),
+    };
+    if !lm_fit(profile, &mut params, model, sign_amplitude(sign)) {
+        return None;
+    }
+    let [a, mu, sigma, b] = params;
+    if ![a, mu, sigma, b].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // ピーク/ステップが領域外へ逃げた、幅が非現実的、振幅がノイズ程度 → 失敗。
+    // ガウシアンは従来どおり σ ≥ 0.05 を要求する。CDF は理想的なステップ
+    // （σ → 0）も扱うため σ > 0 であればよい（LM 側で 0.05 に下限を置く）。
+    let sigma_ok = match model {
+        FitModel::Gaussian => (0.05..=(n as f64)).contains(&sigma),
+        FitModel::GaussianCdf => sigma > 0.0 && sigma <= n as f64 + 1e-9,
+    };
+    if mu < 0.0 || mu > (n - 1) as f64 || !sigma_ok {
+        return None;
+    }
+    let min_amplitude = match model {
+        FitModel::Gaussian => range * 0.1,
+        // CDF の振幅はステップ高さなので、ほぼ range になる。
+        FitModel::GaussianCdf => range * 0.2,
+    };
+    if a.abs() < min_amplitude {
+        return None;
+    }
+    Some(GaussFit {
+        mu,
+        sigma,
+        amplitude: a,
+        baseline: b,
+        model,
+    })
+}
+
+/// ガウシアンの初期値 [A, μ, log σ, B]。
+/// σ の初期値は従来と同じ 1.5 px なので、log σ の初期値は ln(1.5)。
+fn gaussian_initial(profile: &[f64], sign: FitSign) -> [f64; 4] {
+    let n = profile.len();
     let b0 = (profile[0] + profile[n - 1]) * 0.5;
     let dev: Vec<f64> = profile.iter().map(|v| v - b0).collect();
     let imax = (0..n)
@@ -135,68 +257,51 @@ pub fn fit_gaussian(profile: &[f64], sign: FitSign) -> Option<GaussFit> {
         den += signed_dev(&d, sign).abs();
     }
     let mu0 = if den > 0.0 { num / den } else { imax as f64 };
-
-    // 符号固定のとき、振幅の初期値がその符号を持つよう dev を選ぶ。
-    let mut params = [signed_dev(&dev[imax], sign), mu0, 1.5, b0];
-    if !lm_fit(profile, &mut params, true, sign_amplitude(sign)) {
-        return None;
-    }
-    let [a, mu, sigma, b] = params;
-    // ピークが領域外へ逃げた、幅が非現実的、振幅がノイズ程度 → 失敗。
-    if mu < 0.0 || mu > (n - 1) as f64 || !(0.05..=(n as f64)).contains(&sigma) {
-        return None;
-    }
-    if a.abs() < (max - min) * 0.1 {
-        return None;
-    }
-    Some(GaussFit {
-        mu,
-        sigma,
-        amplitude: a,
-        baseline: b,
-    })
+    [signed_dev(&dev[imax], sign), mu0, 1.5f64.ln(), b0]
 }
 
-/// プロファイルの微分へガウシアンを当てはめ、輝度のステップ位置を求める。
-/// `sign` は振幅係数の符号制約。
-pub fn fit_derivative_gaussian(profile: &[f64], sign: FitSign) -> Option<GaussFit> {
-    let d = derivative(profile);
-    let n = d.len();
-    if n < 3 {
-        return None;
+/// ガウス CDF の初期値 [A, μ, log σ, B]。
+/// 両端の高低からステップの向きを決め、ベースラインは低い側の plateau、
+/// μ は中間レベルを横切る位置（線形補間）とする。
+/// σ の初期値は従来の微分ガウシアンと同じ 2.0 px なので、log σ は ln(2.0)。
+fn gaussian_cdf_initial(profile: &[f64], sign: FitSign) -> [f64; 4] {
+    let n = profile.len();
+    let min = profile.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max = profile.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let rising = profile[n - 1] >= profile[0];
+    let (b0, amp0) = if rising {
+        (min, max - min)
+    } else {
+        (max, min - max)
+    };
+    let a0 = signed_dev(&amp0, sign);
+
+    // 中間レベルを横切る位置。単調でない場合も最初の交差を使う。
+    let mid = (min + max) * 0.5;
+    let mut mu0 = (n as f64 - 1.0) * 0.5;
+    for i in 1..n {
+        let crossed = if rising {
+            profile[i] >= mid
+        } else {
+            profile[i] <= mid
+        };
+        if crossed {
+            let (y0, y1) = (profile[i - 1], profile[i]);
+            let frac = if (y1 - y0).abs() > f64::EPSILON {
+                ((mid - y0) / (y1 - y0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            mu0 = (i - 1) as f64 + frac;
+            break;
+        }
     }
-    let imax = (0..n)
-        .max_by(|&i, &j| {
-            let (a, b) = (signed_dev(&d[i], sign), signed_dev(&d[j], sign));
-            a.abs().partial_cmp(&b.abs()).unwrap()
-        })
-        .unwrap();
-    let mut params = [signed_dev(&d[imax], sign), imax as f64, 2.0, 0.0];
-    if !lm_fit(&d, &mut params, false, sign_amplitude(sign)) {
-        return None;
-    }
-    let [a, mu, sigma, b] = params;
-    let range = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-        - d.iter().cloned().fold(f64::INFINITY, f64::min);
-    if range < 1e-6
-        || mu < 0.0
-        || mu > (n - 1) as f64
-        || !(0.05..=(n as f64)).contains(&sigma)
-        || a.abs() < range * 0.2
-    {
-        return None;
-    }
-    Some(GaussFit {
-        mu,
-        sigma,
-        amplitude: a,
-        baseline: b,
-    })
+    [a0, mu0, 2.0f64.ln(), b0]
 }
 
 /// 符号制約に沿った値。Any ならそのまま。Positive なら正の値だけ
 /// （負の値は無視して 0）、Negative なら負の値だけを取り出す。
-/// ピーク初期値の選択に使う（評価は絶対値で行うため、符号を揃える）。
+/// ピーク/ステップ初期値の選択に使う（評価は絶対値で行うため、符号を揃える）。
 fn signed_dev(v: &f64, sign: FitSign) -> f64 {
     match sign {
         FitSign::Any => *v,
@@ -215,29 +320,25 @@ fn sign_amplitude(sign: FitSign) -> Option<f64> {
 }
 
 /// `region` のモードに応じたプロファイルとフィット結果。
-/// 微分系は輝度プロファイルの微分を返す（プロットはこの微分を描く）。
-/// フィッティングなしはプロファイルのみ（フィットなし）。
+/// プロットは常に輝度プロファイルそのものを描く。
 pub fn fit_profile(img: &Gray16, region: &FitRegion) -> (Vec<f64>, Option<GaussFit>) {
     let profile = extract_profile(img, region);
-    match region.mode {
-        FitMode::Off => (profile, None),
-        FitMode::Gaussian => {
-            let fit = fit_gaussian(&profile, region.sign);
-            (profile, fit)
-        }
-        FitMode::DerivativeGaussian => {
-            let fit = fit_derivative_gaussian(&profile, region.sign);
-            let d = derivative(&profile);
-            (d, fit)
-        }
-    }
+    let fit = match region.mode {
+        FitMode::Off => None,
+        FitMode::Gaussian => fit_gaussian(&profile, region.sign),
+        FitMode::GaussianCdf => fit_gaussian_cdf(&profile, region.sign),
+    };
+    (profile, fit)
 }
 
-/// Levenberg-Marquardt による 4 パラメータガウシアンフィット。
-/// `baseline` が true のとき B も自由、false（微分モード）なら B は 0 に固定。
+/// Levenberg-Marquardt による 4 パラメータフィット。
+/// 内部パラメータは [A（符号制約時は c）, μ, log σ, B] で、σ は
+/// `exp(params[2])` として常に正になる。呼び出し後、params[0] は実振幅、
+/// params[2] は σ に戻る。
+///
 /// `amp_sign` が Some(s) のとき振幅 A = s·c²（c = params[0]）と置き、
-/// A の符号を s に固定する。呼び出し後、params[0] は実際の振幅に戻る。
-fn lm_fit(data: &[f64], params: &mut [f64; 4], baseline: bool, amp_sign: Option<f64>) -> bool {
+/// A の符号を s に固定する。
+fn lm_fit(data: &[f64], params: &mut [f64; 4], model: FitModel, amp_sign: Option<f64>) -> bool {
     let n = data.len();
     let mut lambda = 1e-3;
     let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
@@ -254,93 +355,117 @@ fn lm_fit(data: &[f64], params: &mut [f64; 4], baseline: bool, amp_sign: Option<
         // params[0] を符号付き振幅から c = √|A| へ変換する。
         params[0] = params[0].abs().sqrt();
     }
+    // σ を「正で現実的な範囲」に保つための log σ の上下限。
+    // ガウシアンは 0.05 未満を従来どおり呼び出し側で棄却するため、ここでは
+    // 数値的に 0 にならない程度の下限に留める。CDF は理想的なステップ
+    // （σ → 0）でも安定して収束するよう 0.05 を下限にする。
+    let log_sigma_min = match model {
+        FitModel::Gaussian => 1e-6f64.ln(),
+        FitModel::GaussianCdf => 0.05f64.ln(),
+    };
+    // 上限は σ が数値的に破綻しないためのもので、現実的な範囲かどうかは
+    // 呼び出し側の検証（σ ≤ n）で判断する。
+    let log_sigma_max = 1e6f64.ln();
 
-    for _ in 0..50 {
-        // 残差とヤコビアン（数値微分は使わず解析的に計算する）。
-        let mut r = vec![0.0; n];
-        let mut j = vec![[0.0; 4]; n];
-        for (i, &xi) in x.iter().enumerate() {
-            let [_, mu, sigma, b] = *params;
-            let a = amp(params);
-            let e = (-((xi - mu).powi(2)) / (2.0 * sigma * sigma)).exp();
-            let f = a * e + b;
-            r[i] = data[i] - f;
-            j[i][0] = damp(params, e); // dA（符号制約時は dc）
-            j[i][1] = a * e * (xi - mu) / (sigma * sigma); // dμ
-            j[i][2] = a * e * (xi - mu).powi(2) / sigma.powi(3); // dσ
-            j[i][3] = if baseline { 1.0 } else { 0.0 }; // dB
-        }
+    let converged = (|| -> bool {
+        for _ in 0..50 {
+            // 残差とヤコビアン（数値微分は使わず解析的に計算する）。
+            let mut r = vec![0.0; n];
+            let mut j = vec![[0.0; 4]; n];
+            for (i, &xi) in x.iter().enumerate() {
+                let [_, mu, log_sigma, b] = *params;
+                let sigma = log_sigma.exp();
+                let a = amp(params);
+                let (f, row) = model.value_and_jacobian(xi, a, mu, sigma, b);
+                r[i] = data[i] - f;
+                j[i][0] = damp(params, row[0]); // dA（符号制約時は dc）
+                j[i][1] = row[1]; // dμ
+                j[i][2] = row[2]; // d log σ
+                j[i][3] = row[3]; // dB
+            }
 
-        // 正規方程式 (JᵀJ + λ·diag(JᵀJ)) δ = Jᵀr
-        let mut jtj = [[0.0; 4]; 4];
-        let mut jtr = [0.0; 4];
-        for i in 0..n {
-            for a in 0..4 {
-                jtr[a] += j[i][a] * r[i];
-                for b in 0..4 {
-                    jtj[a][b] += j[i][a] * j[i][b];
+            // 正規方程式 (JᵀJ + λ·diag(JᵀJ)) δ = Jᵀr
+            let mut jtj = [[0.0; 4]; 4];
+            let mut jtr = [0.0; 4];
+            for i in 0..n {
+                for a in 0..4 {
+                    jtr[a] += j[i][a] * r[i];
+                    for b in 0..4 {
+                        jtj[a][b] += j[i][a] * j[i][b];
+                    }
                 }
             }
-        }
-        if !baseline {
-            // B を固定するモードでは列 3 が退化する（すべて 0）ので、
-            // 単位を入れて δB = 0 のまま解けるようにする。
-            jtj[3][3] = 1.0;
-        }
-        let mut diag = [1e-9; 4];
-        for k in 0..4 {
-            diag[k] = jtj[k][k].max(1e-9);
-        }
-        for _ in 0..20 {
-            let mut m = jtj;
+            let mut diag = [1e-9; 4];
             for k in 0..4 {
-                m[k][k] += lambda * diag[k];
+                diag[k] = jtj[k][k].max(1e-9);
             }
-            let Some(delta) = solve4(m, jtr) else {
-                return false;
-            };
-            let mut next = *params;
-            for k in 0..4 {
-                next[k] += delta[k];
-            }
-            if !next.iter().all(|v| v.is_finite()) {
-                return false;
-            }
-            let rss = |p: &[f64; 4]| -> f64 {
-                let [_, mu, sigma, b] = *p;
-                let a = amp(p);
-                x.iter()
-                    .zip(data)
-                    .map(|(&xi, &y)| {
-                        let f = a * (-((xi - mu).powi(2)) / (2.0 * sigma * sigma)).exp() + b;
-                        (y - f).powi(2)
-                    })
-                    .sum()
-            };
-            let (old, new) = (rss(params), rss(&next));
-            if new < old {
-                *params = next;
-                lambda *= 0.5;
-                // 更新幅が十分小さくなったら収束。
-                let scale = params.iter().map(|v| v.abs()).fold(0.0, f64::max);
-                let step = delta.iter().map(|v| v.abs()).fold(0.0, f64::max);
-                if step < 1e-8 * (scale + 1.0) {
-                    params[0] = amp(params);
+            for _ in 0..20 {
+                let mut m = jtj;
+                for k in 0..4 {
+                    m[k][k] += lambda * diag[k];
+                }
+                let Some(delta) = solve4(m, jtr) else {
+                    // ステップが鋭い（σ → 0）と、μ・log σ の列が微小になり
+                    // 正規方程式が数値的に特異になる。解けないときは更新を
+                    // 諦めて減衰を強め、それでも駄目なら現在値を収束とみなす。
+                    lambda *= 10.0;
+                    if lambda > 1e10 {
+                        return true;
+                    }
+                    continue;
+                };
+                let mut next = *params;
+                for k in 0..4 {
+                    next[k] += delta[k];
+                }
+                // σ は必ず正（log σ の範囲内）に保つ。
+                next[2] = next[2].clamp(log_sigma_min, log_sigma_max);
+                if !next.iter().all(|v| v.is_finite()) {
+                    lambda *= 10.0;
+                    if lambda > 1e10 {
+                        return true;
+                    }
+                    continue;
+                }
+                let rss = |p: &[f64; 4]| -> f64 {
+                    let [_, mu, log_sigma, b] = *p;
+                    let sigma = log_sigma.exp();
+                    let a = amp(p);
+                    x.iter()
+                        .zip(data)
+                        .map(|(&xi, &y)| (y - model.value(xi, a, mu, sigma, b)).powi(2))
+                        .sum()
+                };
+                let (old, new) = (rss(params), rss(&next));
+                if new < old {
+                    let step = (0..4)
+                        .map(|k| (next[k] - params[k]).abs())
+                        .fold(0.0, f64::max);
+                    *params = next;
+                    lambda *= 0.5;
+                    // 更新幅が十分小さくなったら収束。
+                    let scale = params.iter().map(|v| v.abs()).fold(0.0, f64::max);
+                    if step < 1e-8 * (scale + 1.0) {
+                        return true;
+                    }
+                    break;
+                }
+                lambda *= 10.0;
+                // 減衰が強すぎて更新できないなら、これ以上動かないので収束とみなす
+                // （解の妥当性は呼び出し側の検証で判断する）。
+                if lambda > 1e10 {
                     return true;
                 }
-                break;
-            }
-            lambda *= 10.0;
-            // 減衰が強すぎて更新できないなら、これ以上動かないので収束とみなす
-            // （解の妥当性は呼び出し側の検証で判断する）。
-            if lambda > 1e10 {
-                params[0] = amp(params);
-                return true;
             }
         }
+        true
+    })();
+
+    if converged {
+        params[0] = amp(params);
+        params[2] = params[2].exp();
     }
-    params[0] = amp(params);
-    true
+    converged
 }
 
 /// 4x4 の連立一次方程式をガウスの消去法（Gauss-Jordan）で解く。
@@ -435,23 +560,37 @@ mod tests {
     }
 
     #[test]
-    fn derivative_gaussian_finds_step_position() {
+    fn gaussian_cdf_finds_step_position() {
         let img = step_image(60, 60, 30.0, 200, 3000);
         let region = region(
             Pt2::new(30.0, 30.0),
             Pt2::new(1.0, 0.0),
             41,
             15,
-            FitMode::DerivativeGaussian,
+            FitMode::GaussianCdf,
         );
         let profile = extract_profile(&img, &region);
-        let fit =
-            fit_derivative_gaussian(&profile, FitSign::Any).expect("ステップがあるので成功する");
+        let fit = fit_gaussian_cdf(&profile, FitSign::Any).expect("ステップがあるので成功する");
         // ステップは x=29 と x=30 の間なので、位置は 19.5 が正解。
         assert!((fit.mu - 19.5).abs() < 0.05, "{}", fit.mu);
+        assert!(fit.sigma > 0.0, "sigma は正: {}", fit.sigma);
         let pos = fit_endpoint(&img, &region).unwrap();
         assert!((pos.x - 29.5).abs() < 0.05, "{}", pos.x);
         assert!((pos.y - 30.0).abs() < 1e-9);
+    }
+
+    /// ぼかしたステップ（既知の μ・σ）から CDF のパラメータを復元できること。
+    #[test]
+    fn gaussian_cdf_recovers_blurred_step() {
+        let (n, mu, sigma, a, b) = (41, 18.5, 2.5, 900.0, 100.0);
+        let profile: Vec<f64> = (0..n)
+            .map(|i| b + a * normal_cdf((i as f64 - mu) / sigma))
+            .collect();
+        let fit = fit_gaussian_cdf(&profile, FitSign::Any).expect("CDF にフィット");
+        assert!((fit.mu - mu).abs() < 0.1, "mu = {}", fit.mu);
+        assert!((fit.sigma - sigma).abs() < 0.2, "sigma = {}", fit.sigma);
+        assert!((fit.amplitude - a).abs() < 5.0, "A = {}", fit.amplitude);
+        assert!((fit.baseline - b).abs() < 5.0, "B = {}", fit.baseline);
     }
 
     #[test]
@@ -475,6 +614,7 @@ mod tests {
         let profile = extract_profile(&img, &region);
         let fit = fit_gaussian(&profile, FitSign::Any).expect("バンドがあるので成功する");
         assert!((fit.mu - 15.0).abs() < 0.1, "中心行 15: {}", fit.mu);
+        assert!(fit.sigma > 0.0, "sigma は正: {}", fit.sigma);
         let pos = fit_endpoint(&img, &region).unwrap();
         assert!((pos.x - 40.0).abs() < 0.1, "{}", pos.x);
     }
@@ -494,7 +634,7 @@ mod tests {
         );
         let profile = extract_profile(&img, &region);
         assert!(fit_gaussian(&profile, FitSign::Any).is_none());
-        assert!(fit_derivative_gaussian(&profile, FitSign::Any).is_none());
+        assert!(fit_gaussian_cdf(&profile, FitSign::Any).is_none());
     }
 
     /// 符号固定ガウシアン: 明るいバンドには正のみ、暗いバンドには負のみが
@@ -587,10 +727,10 @@ mod tests {
         );
     }
 
-    /// 符号固定微分ガウシアン: 上がるステップには正のみがフィットし、
+    /// 符号固定 CDF: 上がるステップには正のみがフィットし、
     /// 下がるステップでは負のみがフィットする。
     #[test]
-    fn sign_constrained_derivative_picks_matching_step() {
+    fn sign_constrained_gaussian_cdf_picks_matching_step() {
         let rising = step_image(60, 60, 30.0, 200, 3000);
         let falling = step_image(60, 60, 30.0, 3000, 200);
         let region = region(
@@ -598,20 +738,20 @@ mod tests {
             Pt2::new(1.0, 0.0),
             41,
             15,
-            FitMode::DerivativeGaussian,
+            FitMode::GaussianCdf,
         );
         let rp = extract_profile(&rising, &region);
         let fp = extract_profile(&falling, &region);
 
-        let pos = fit_derivative_gaussian(&rp, FitSign::Positive).expect("上がるステップ");
+        let pos = fit_gaussian_cdf(&rp, FitSign::Positive).expect("上がるステップ");
         assert!(pos.amplitude > 0.0);
         assert!((pos.mu - 19.5).abs() < 0.05);
-        assert!(fit_derivative_gaussian(&rp, FitSign::Negative).is_none());
+        assert!(fit_gaussian_cdf(&rp, FitSign::Negative).is_none());
 
-        let neg = fit_derivative_gaussian(&fp, FitSign::Negative).expect("下がるステップ");
+        let neg = fit_gaussian_cdf(&fp, FitSign::Negative).expect("下がるステップ");
         assert!(neg.amplitude < 0.0);
         assert!((neg.mu - 19.5).abs() < 0.05);
-        assert!(fit_derivative_gaussian(&fp, FitSign::Positive).is_none());
+        assert!(fit_gaussian_cdf(&fp, FitSign::Positive).is_none());
     }
 
     #[test]
