@@ -15,7 +15,9 @@ use crate::command::{Command, Filter, FilterKind, ResultFormat};
 use crate::document::Document;
 use crate::frame::LengthUnit;
 use crate::gray::Gray16;
-use crate::settings::{Language, Settings};
+use crate::settings::{
+    AnnotationBackground, AnnotationColor, Language, Settings,
+};
 
 /// 編集対象のコマンドを差し替え、必要な範囲だけ再計算対象にする。
 pub(crate) fn set_command(doc: &mut Document, index: usize, cmd: Command) {
@@ -1133,6 +1135,35 @@ impl FilterDialog {
 
 // -------------------------------------------------------------- 設定
 
+fn annotation_color_label(color: AnnotationColor) -> String {
+    match color {
+        AnnotationColor::Red => t!("settings.color_red"),
+        AnnotationColor::Orange => t!("settings.color_orange"),
+        AnnotationColor::Yellow => t!("settings.color_yellow"),
+        AnnotationColor::Green => t!("settings.color_green"),
+        AnnotationColor::Cyan => t!("settings.color_cyan"),
+        AnnotationColor::Blue => t!("settings.color_blue"),
+        AnnotationColor::Magenta => t!("settings.color_magenta"),
+        AnnotationColor::White => t!("settings.color_white"),
+        AnnotationColor::Black => t!("settings.color_black"),
+    }
+    .into_owned()
+}
+
+fn annotation_background_label(background: AnnotationBackground) -> String {
+    match background {
+        AnnotationBackground::Transparent => t!("settings.bg_transparent"),
+        AnnotationBackground::Black => t!("settings.bg_black"),
+        AnnotationBackground::White => t!("settings.bg_white"),
+        AnnotationBackground::Gray => t!("settings.bg_gray"),
+        AnnotationBackground::Red => t!("settings.bg_red"),
+        AnnotationBackground::Green => t!("settings.bg_green"),
+        AnnotationBackground::Blue => t!("settings.bg_blue"),
+        AnnotationBackground::Yellow => t!("settings.bg_yellow"),
+    }
+    .into_owned()
+}
+
 /// アプリ全体の設定ウィンドウ。コマンドには紐付かないので、
 /// 変更は即座に反映され、閉じたあとも eframe の persistence で保存される。
 #[derive(Default)]
@@ -1156,6 +1187,43 @@ impl SettingsDialog {
                         .text(t!("settings.length_digits").as_ref()),
                 );
                 ui.label(t!("settings.length_digits_hint").as_ref());
+                ui.add_space(8.0);
+                ui.label(t!("settings.annotation_color").as_ref());
+                egui::ComboBox::from_id_salt("annotation_color")
+                    .selected_text(annotation_color_label(settings.annotation_color))
+                    .show_ui(ui, |ui| {
+                        for color in AnnotationColor::ALL {
+                            ui.selectable_value(
+                                &mut settings.annotation_color,
+                                color,
+                                annotation_color_label(color),
+                            );
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.label(t!("settings.annotation_background").as_ref());
+                egui::ComboBox::from_id_salt("annotation_background")
+                    .selected_text(annotation_background_label(
+                        settings.annotation_background,
+                    ))
+                    .show_ui(ui, |ui| {
+                        for background in AnnotationBackground::ALL {
+                            ui.selectable_value(
+                                &mut settings.annotation_background,
+                                background,
+                                annotation_background_label(background),
+                            );
+                        }
+                    });
+                ui.label(t!("settings.annotation_background_hint").as_ref());
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut settings.show_numbers_outside_measure,
+                    t!("settings.show_numbers_outside_measure").as_ref(),
+                )
+                .on_hover_text(
+                    t!("settings.show_numbers_outside_measure_hint").as_ref(),
+                );
                 ui.add_space(8.0);
                 // 言語選択。選んだ瞬間から反映し、次回起動後も設定が引き継がれる。
                 ui.label(t!("settings.language").as_ref());

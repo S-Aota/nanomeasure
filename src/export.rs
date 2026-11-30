@@ -11,12 +11,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ab_glyph::{FontArc, FontVec, PxScale};
+use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont, point};
 use egui::Color32;
 use image::{ImageBuffer, Luma, Pixel, Rgb};
 use imageproc::definitions::Clamp;
-use imageproc::drawing::{draw_polygon_mut, draw_text_mut, text_size};
+use imageproc::drawing::{
+    draw_filled_rect_mut, draw_polygon_mut, draw_text_mut, text_size,
+};
 use imageproc::point::Point;
+use imageproc::rect::Rect as ImageRect;
 
 use rust_i18n::t;
 
@@ -25,7 +28,10 @@ use crate::document::Document;
 use crate::frame::{Frame, Scale};
 use crate::gray::Gray16;
 use crate::measure::{ComputedMeasure, Pt2, ToolKind, format_angle, format_measurement};
-use crate::measure_mode::{COLOR_DISTANCE, COLOR_GUIDE, region_edge_colors};
+use crate::measure_mode::{
+    ANGLE_LABEL_OFFSET_PX, COLOR_GUIDE, LABEL_BG_PAD_PX, LABEL_FONT_PX, VALUE_LABEL_OFFSET_PX,
+};
+use crate::settings::AnnotationStyle;
 
 /// 出力先テンプレートの既定値。`{dir}` / `{filename}` は保存時に画像パスから解決。
 pub const DEFAULT_EXPORT_PATH: &str = "{dir}/{filename}_result.jpg";
@@ -96,9 +102,10 @@ pub fn render(
     overlays: &[(&ComputedMeasure, Option<Scale>)],
     annotation_scale: f32,
     digits: u8,
+    style: AnnotationStyle,
 ) -> ImageBuffer<Luma<u16>, Vec<u16>> {
     let mut out = img.to_luma16_buffer();
-    draw_overlays(&mut out, img, overlays, annotation_scale, digits);
+    draw_overlays(&mut out, img, overlays, annotation_scale, digits, style);
     out
 }
 
@@ -109,9 +116,10 @@ pub fn render8(
     overlays: &[(&ComputedMeasure, Option<Scale>)],
     annotation_scale: f32,
     digits: u8,
+    style: AnnotationStyle,
 ) -> ImageBuffer<Luma<u8>, Vec<u8>> {
     let mut out = img.to_luma8_buffer();
-    draw_overlays(&mut out, img, overlays, annotation_scale, digits);
+    draw_overlays(&mut out, img, overlays, annotation_scale, digits, style);
     out
 }
 
@@ -122,6 +130,7 @@ pub fn render_rgb(
     overlays: &[(&ComputedMeasure, Option<Scale>)],
     annotation_scale: f32,
     digits: u8,
+    style: AnnotationStyle,
 ) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
     let mut out = ImageBuffer::from_fn(img.width, img.height, |x, y| {
         let v = if img.depth == 8 {
@@ -131,7 +140,7 @@ pub fn render_rgb(
         };
         Rgb([v, v, v])
     });
-    draw_overlays(&mut out, img, overlays, annotation_scale, digits);
+    draw_overlays(&mut out, img, overlays, annotation_scale, digits, style);
     out
 }
 
@@ -190,6 +199,7 @@ pub fn save_image_export(
     index: usize,
     skip: Option<usize>,
     digits: u8,
+    style: AnnotationStyle,
 ) -> Result<Option<PathBuf>, String> {
     let Some(Command::ExportImage {
         output,
@@ -220,17 +230,23 @@ pub fn save_image_export(
         .collect();
     if *color {
         save_rgb(
-            &render_rgb(&frame.image, &overlays, *annotation_scale, digits),
+            &render_rgb(
+                &frame.image,
+                &overlays,
+                *annotation_scale,
+                digits,
+                style,
+            ),
             &path,
         )?;
     } else if frame.image.depth == 8 {
         save8(
-            render8(&frame.image, &overlays, *annotation_scale, digits),
+            render8(&frame.image, &overlays, *annotation_scale, digits, style),
             &path,
         )?;
     } else {
         save(
-            render(&frame.image, &overlays, *annotation_scale, digits),
+            render(&frame.image, &overlays, *annotation_scale, digits, style),
             &path,
         )?;
     }
@@ -631,6 +647,7 @@ fn draw_overlays<P>(
     overlays: &[(&ComputedMeasure, Option<Scale>)],
     annotation_scale: f32,
     digits: u8,
+    style: AnnotationStyle,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
@@ -638,7 +655,7 @@ fn draw_overlays<P>(
     let f = base_scale(src) * annotation_scale.clamp(ANNOTATION_SCALE_MIN, ANNOTATION_SCALE_MAX);
     let font = font();
     for (computed, scale) in overlays {
-        draw_computed(img, computed, *scale, f, font.as_ref(), digits);
+        draw_computed(img, computed, *scale, f, font.as_ref(), digits, style);
     }
 }
 
@@ -663,6 +680,7 @@ fn font() -> &'static Option<FontArc> {
 }
 
 /// 測長オーバーレイ 1 コマンド分を描く（measure_mode::draw_computed と同じ内容）。
+/// 画像出力ではフィッティング領域の枠は描かない。
 fn draw_computed<P>(
     img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
     computed: &ComputedMeasure,
@@ -670,42 +688,26 @@ fn draw_computed<P>(
     f: f32,
     font: Option<&FontArc>,
     digits: u8,
+    style: AnnotationStyle,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
+    let color = P::from_screen(style.color);
+    let background = style.background.map(P::from_screen);
     for t in computed.tools.iter() {
-        // フィッティング領域の枠（点線）。符号固定モードは辺ごとに明暗を
-        // 付けるので、画面と同じ `region_edge_colors` で 1 辺ずつ描く。
-        for region in &t.fit_regions {
-            let poly = region.corners();
-            let colors = region_edge_colors(region.mode, region.sign);
-            for i in 0..4 {
-                draw_dashed_polyline(
-                    img,
-                    &[poly[i], poly[(i + 1) % 4]],
-                    f,
-                    P::from_screen(colors[i]),
-                );
-            }
-        }
         match t.kind {
             ToolKind::Distance => {
-                draw_line_and_arrows(img, t.p1, t.p2, f, P::from_screen(COLOR_DISTANCE));
+                draw_line_and_arrows(img, t.p1, t.p2, f, color);
                 if let Some(len) = t.length_px {
                     // 番号は結果リストと同じ通し番号（補助線には振らない）。
-                    let text = match computed.number(t.id) {
+                    let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
+                    let text = match number {
                         Some(n) => format!("#{n} {}", format_measurement(len, scale, digits)),
                         None => format_measurement(len, scale, digits),
                     };
                     draw_value_label(
-                        img,
-                        font,
-                        t.p1,
-                        t.p2,
-                        text,
-                        P::from_screen(COLOR_DISTANCE),
-                        f,
+                        img, font, t.p1, t.p2, text, color, background, f,
                     );
                 }
             }
@@ -724,22 +726,30 @@ fn draw_computed<P>(
                     // 補助線は結果リストに出ないので番号は付けない。
                     let sign = if d >= 0.0 { "+" } else { "-" };
                     let text = format!("{sign}{}", format_measurement(d.abs(), scale, digits));
-                    draw_value_label(img, font, t.p1, t.p2, text, guide, f);
+                    draw_value_label(img, font, t.p1, t.p2, text, guide, background, f);
                 }
             }
             ToolKind::Angle => {
                 // 頂点 p2 を共有する 2 線分。なす角を二等分線方向に表示する
                 // （画面版と同じ）。
                 let Some(p3) = t.p3 else { continue };
-                let color = P::from_screen(COLOR_DISTANCE);
                 draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), color);
                 draw_thick_line(img, t.p2, p3, (2.0 * f).max(1.0), color);
                 if let Some(deg) = t.angle_deg {
-                    let text = match computed.number(t.id) {
+                    let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
+                    let text = match number {
                         Some(n) => format!("#{n} {}", format_angle(deg, digits)),
                         None => format_angle(deg, digits),
                     };
-                    draw_angle_label(img, font, (t.p1, t.p2, p3), text, color, f);
+                    draw_angle_label(
+                        img,
+                        font,
+                        (t.p1, t.p2, p3),
+                        text,
+                        color,
+                        background,
+                        f,
+                    );
                 }
             }
         }
@@ -806,7 +816,7 @@ fn draw_offset_link<P>(
     draw_arrow_head(img, om, (om - sm).normalize(), f, color);
 }
 
-/// 線の中点から少し浮かせて測定値を描く（画面の draw_value_label より少し離す）。
+/// 線の中点から少し浮かせて測定値を描く（画面の draw_value_label と同じ位置）。
 fn draw_value_label<P>(
     img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
     font: Option<&FontArc>,
@@ -814,28 +824,28 @@ fn draw_value_label<P>(
     b: Pt2,
     text: String,
     color: P,
+    background: Option<P>,
     f: f32,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
+    let anchor = value_label_anchor(a, b, f);
+    draw_label(img, font, anchor, text, color, background, f);
+}
+
+/// 二点間測長ラベルのアンカー。画面の `draw_value_label` と同じ向き・距離
+/// （線の左側に `VALUE_LABEL_OFFSET_PX` 画面 px）に置く。
+fn value_label_anchor(a: Pt2, b: Pt2, f: f32) -> Pt2 {
     let mid = (a + b) * 0.5;
     let d = b - a;
-    let n = if d.length() > 1.0 {
-        d.perp() / d.length()
+    // 画面の Vec2::rot90 と同じ向き（(x, y) → (y, -x)）にそろえる。
+    let n = if d.length() * f as f64 > 1.0 {
+        Pt2::new(d.y, -d.x) / d.length()
     } else {
         Pt2::new(0.0, 1.0)
     };
-    let anchor = mid + n * 13.0 * f as f64;
-    let Some(font) = font else {
-        return;
-    };
-    let px = PxScale::from(12.0 * f);
-    let (w, h) = text_size(px, font, &text);
-    // draw_text_mut の y はテキスト上端。下端を anchor に合わせる。
-    let x = (anchor.x - w as f64 * 0.5).round() as i32;
-    let y = (anchor.y - h as f64).round() as i32;
-    draw_text_mut(img, color, x, y, px, font, &text);
+    mid + n * (VALUE_LABEL_OFFSET_PX * f) as f64
 }
 
 /// 角度のラベル。頂点から二等分線方向へ少し浮かせて描く（画面版と同じ位置）。
@@ -846,12 +856,20 @@ fn draw_angle_label<P>(
     pts: (Pt2, Pt2, Pt2),
     text: String,
     color: P,
+    background: Option<P>,
     f: f32,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
     let (a, v, b) = pts;
+    let anchor = angle_label_anchor(a, v, b, f);
+    draw_label(img, font, anchor, text, color, background, f);
+}
+
+/// 角度ラベルのアンカー。頂点から二等分線方向へ `ANGLE_LABEL_OFFSET_PX`
+/// 画面 px だけ離す（画面版と同じ）。
+fn angle_label_anchor(a: Pt2, v: Pt2, b: Pt2, f: f32) -> Pt2 {
     let (u1, u2) = (a - v, b - v);
     let bisect = {
         let d = u1 / u1.length() + u2 / u2.length();
@@ -862,16 +880,100 @@ fn draw_angle_label<P>(
             Pt2::new(0.0, -1.0)
         }
     };
-    let anchor = v + bisect * 16.0 * f as f64;
+    v + bisect * (ANGLE_LABEL_OFFSET_PX * f) as f64
+}
+
+/// 中央下寄せのラベル。`anchor` はテキストの下端中央。
+/// 背景色が指定されていれば文字の後ろに敷く。
+fn draw_label<P>(
+    img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
+    font: Option<&FontArc>,
+    anchor: Pt2,
+    text: String,
+    color: P,
+    background: Option<P>,
+    f: f32,
+) where
+    P: AnnotationPixel,
+    P::Subpixel: Into<f32> + Clamp<f32>,
+{
     let Some(font) = font else {
         return;
     };
-    let px = PxScale::from(12.0 * f);
+    let px = PxScale::from(LABEL_FONT_PX * f);
     let (w, h) = text_size(px, font, &text);
     // draw_text_mut の y はテキスト上端。下端を anchor に合わせる。
     let x = (anchor.x - w as f64 * 0.5).round() as i32;
     let y = (anchor.y - h as f64).round() as i32;
+    if let Some(background) = background {
+        let pad = (LABEL_BG_PAD_PX * f).round().max(0.0) as i32;
+        let ink = text_ink_rect(px, font, &text);
+        draw_filled_rect_mut(
+            img,
+            label_background_rect(x, y, w, h, ink, pad),
+            background,
+        );
+    }
     draw_text_mut(img, color, x, y, px, font, &text);
+}
+
+/// テキストの実際のインク範囲。`draw_text_mut` の描画原点を (0, 0) と
+/// したときの座標で返す。imageproc と同じ順序でグリフを配置し、
+/// 行高（ascent + descent）ではなく各グリフの `px_bounds` を union する。
+fn text_ink_rect(px: PxScale, font: &FontArc, text: &str) -> Option<ab_glyph::Rect> {
+    if text.is_empty() {
+        return None;
+    }
+    let scaled = font.as_scaled(px);
+    let mut w = 0.0;
+    let mut prev: Option<ab_glyph::GlyphId> = None;
+    let mut bounds: Option<ab_glyph::Rect> = None;
+    for c in text.chars() {
+        let id = scaled.glyph_id(c);
+        let glyph = id.with_scale_and_position(px, point(w, scaled.ascent()));
+        w += scaled.h_advance(id);
+        if let Some(outline) = scaled.outline_glyph(glyph) {
+            if let Some(prev) = prev {
+                w += scaled.kern(id, prev);
+            }
+            prev = Some(id);
+            let bb = outline.px_bounds();
+            bounds = Some(match bounds {
+                Some(b) => ab_glyph::Rect {
+                    min: point(b.min.x.min(bb.min.x), b.min.y.min(bb.min.y)),
+                    max: point(b.max.x.max(bb.max.x), b.max.y.max(bb.max.y)),
+                },
+                None => bb,
+            });
+        }
+    }
+    bounds
+}
+
+/// 背景矩形。インク範囲があればそれを `pad` だけ広げ、無ければ
+/// 行高 `w` × `h` の矩形（従来の挙動）にフォールバックする。
+fn label_background_rect(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    ink: Option<ab_glyph::Rect>,
+    pad: i32,
+) -> ImageRect {
+    let pad = pad.max(0);
+    if let Some(b) = ink {
+        let left = (x as f32 + b.min.x).floor() as i32 - pad;
+        let top = (y as f32 + b.min.y).floor() as i32 - pad;
+        let right = (x as f32 + b.max.x).ceil() as i32 + pad;
+        let bottom = (y as f32 + b.max.y).ceil() as i32 + pad;
+        if right > left && bottom > top {
+            return ImageRect::at(left, top)
+                .of_size((right - left) as u32, (bottom - top) as u32);
+        }
+    }
+    let width = (w as i32 + pad * 2).max(1) as u32;
+    let height = (h as i32 + pad * 2).max(1) as u32;
+    ImageRect::at(x - pad, y - pad).of_size(width, height)
 }
 
 /// 中点を中心にした太さ `width` の線分（4 角形を塗る）。
@@ -904,40 +1006,6 @@ fn draw_thick_line<P>(
     );
 }
 
-/// 折れ線を点線で描く（ダッシュと隙間を交互に）。フィッティング領域の枠に使う。
-fn draw_dashed_polyline<P>(
-    img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
-    pts: &[Pt2],
-    f: f32,
-    color: P,
-) where
-    P: AnnotationPixel,
-    P::Subpixel: Into<f32> + Clamp<f32>,
-{
-    let dash = 6.0 * f;
-    let gap = 5.0 * f;
-    let width = (1.5 * f).max(1.0);
-    for pair in pts.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let ab = b - a;
-        let len = ab.length();
-        if len < 1e-6 {
-            continue;
-        }
-        let dir = ab / len;
-        let mut t = 0.0f64;
-        let mut on = true;
-        while t < len {
-            let seg = (if on { dash } else { gap } as f64).min(len - t);
-            if on {
-                draw_thick_line(img, a + dir * t, a + dir * (t + seg), width, color);
-            }
-            t += seg;
-            on = !on;
-        }
-    }
-}
-
 /// 多角形を塗る（頂点は i32 に丸める。範囲外の画素は無視される）。
 fn fill_polygon<P>(img: &mut ImageBuffer<P, Vec<P::Subpixel>>, pts: &[Pt2], color: P)
 where
@@ -958,6 +1026,7 @@ mod tests {
     use crate::document::{Document, SourceCache};
     use crate::frame::LengthUnit;
     use crate::measure::{MeasureData, MeasureTool};
+    use crate::measure_mode::COLOR_DISTANCE;
 
     fn computed_with_tool(tool: MeasureTool, data: &MeasureData) -> ComputedMeasure {
         let img = Gray16::black(200, 200);
@@ -987,7 +1056,7 @@ mod tests {
         };
         let computed = computed_with_tool(tool, &data);
         let img = Gray16::black(200, 200);
-        let out = render(&img, &[(&computed, None)], 1.0, 5);
+        let out = render(&img, &[(&computed, None)], 1.0, 5, AnnotationStyle::default());
         let line = gray_of_line(COLOR_DISTANCE);
         assert_eq!(out.get_pixel(60, 100).0[0], line, "ラベル外の線上の点");
         assert_eq!(out.get_pixel(100, 0).0[0], 0, "線から離れた画素は元のまま");
@@ -1009,7 +1078,7 @@ mod tests {
             fit2: Default::default(),
         });
         let computed = data.compute(&img, None);
-        let out = render(&img, &[(&computed, None)], 1.0, 5);
+        let out = render(&img, &[(&computed, None)], 1.0, 5, AnnotationStyle::default());
         let line = gray_of_line(COLOR_DISTANCE);
         // 端点 2 の矢印: tip=(300,200)、dir=(1,0)（線の内側向き）。
         // tip - rotate(dir, ±25°)*9 で羽は左側・上下に開く:
@@ -1046,7 +1115,7 @@ mod tests {
         };
         let computed = computed_with_tool(tool, &data);
         let img = Gray16::black(200, 200);
-        let out = render_rgb(&img, &[(&computed, None)], 1.0, 5);
+        let out = render_rgb(&img, &[(&computed, None)], 1.0, 5, AnnotationStyle::default());
         assert_eq!(
             out.get_pixel(60, 100).0,
             [235, 70, 70],
@@ -1074,7 +1143,7 @@ mod tests {
             depth: 8,
             data: vec![0, 100, 200, 255],
         };
-        let out = render8(&img, &[], 1.0, 5);
+        let out = render8(&img, &[], 1.0, 5, AnnotationStyle::default());
         let dir = std::env::temp_dir().join(format!("nanomeasure_8bit_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.png");
@@ -1118,7 +1187,7 @@ mod tests {
             distance: 12.0,
         });
         let computed = data.compute(&img, None);
-        let out = render(&img, &[(&computed, None)], 1.5, 5);
+        let out = render(&img, &[(&computed, None)], 1.5, 5, AnnotationStyle::default());
 
         let dir = std::env::temp_dir().join(format!("nanomeasure_smoke_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1137,7 +1206,7 @@ mod tests {
             );
         }
         // RGB 版: png に保存して赤チャンネルが残ること。
-        let rgb = render_rgb(&img, &[(&computed, None)], 1.5, 5);
+        let rgb = render_rgb(&img, &[(&computed, None)], 1.5, 5, AnnotationStyle::default());
         let rgb_path = dir.join("out_rgb.png");
         save_rgb(&rgb, &rgb_path).expect("RGB 保存できる");
         let read = image::open(&rgb_path).expect("RGB が読める");
@@ -1393,6 +1462,110 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&img_path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// 設定したアノテーション色が画像出力へ反映されること。
+    #[test]
+    fn render_uses_annotation_color() {
+        let mut data = MeasureData::default();
+        let g = data.group_for_new_measurement(ToolKind::Distance);
+        let tool = MeasureTool::Distance {
+            id: 1,
+            p1: Pt2::new(10.0, 100.0),
+            p2: Pt2::new(190.0, 100.0),
+            group: g,
+            fit1: Default::default(),
+            fit2: Default::default(),
+        };
+        let computed = computed_with_tool(tool, &data);
+        let img = Gray16::black(200, 200);
+        let style = AnnotationStyle {
+            color: crate::settings::AnnotationColor::Green.color32(),
+            ..AnnotationStyle::default()
+        };
+        let out = render(&img, &[(&computed, None)], 1.0, 5, style);
+        assert_eq!(
+            out.get_pixel(60, 100).0[0],
+            gray_of_line(style.color),
+            "線が設定色になる"
+        );
+        assert_ne!(
+            out.get_pixel(60, 100).0[0],
+            gray_of_line(COLOR_DISTANCE),
+            "既定の赤ではない"
+        );
+    }
+
+    /// 背景用のインク範囲が行高より小さく、数字の下端で止まること。
+    /// システムフォントが無い環境ではこの確認をスキップする。
+    #[test]
+    fn text_ink_rect_is_tighter_than_line_height() {
+        let Some((bytes, index)) = crate::fonts::first_available_font() else {
+            return;
+        };
+        let font = FontArc::new(FontVec::try_from_vec_and_index(bytes, index).unwrap());
+        let px = PxScale::from(12.0);
+        let text = "#1 12.34";
+        let (_, line_h) = text_size(px, &font, text);
+        let ink = text_ink_rect(px, &font, text).expect("数字のインク範囲");
+        assert!(
+            ink.height() < line_h as f32,
+            "インク高さ {} < 行高 {line_h}",
+            ink.height()
+        );
+        assert!(
+            ink.max.y < line_h as f32,
+            "数字の下端 {} が行高の下端 {line_h} より上",
+            ink.max.y
+        );
+    }
+
+    /// インク範囲があるとき背景矩形が行高矩形より縮み、無いときは
+    /// 従来の行高矩形へフォールバックすること。
+    #[test]
+    fn label_background_rect_uses_ink_bounds() {
+        let full = label_background_rect(10, 20, 100, 20, None, 2);
+        let ink = ab_glyph::Rect {
+            min: ab_glyph::point(10.0, 3.0),
+            max: ab_glyph::point(80.0, 12.0),
+        };
+        let tight = label_background_rect(10, 20, 100, 20, Some(ink), 2);
+        assert!(tight.height() < full.height(), "インク範囲で高さが縮む");
+        assert!(tight.top() > full.top(), "上側もインクに合わせる");
+        assert!(tight.bottom() <= full.bottom());
+        assert_eq!(tight.left(), 10 + 10 - 2);
+        assert_eq!(tight.right(), 10 + 80 + 2 - 1);
+    }
+
+    /// 二点間測長のラベルが画面と同じ側（線の左）に出ること。
+    #[test]
+    fn value_label_anchor_matches_screen_side() {
+        let (a, b) = (Pt2::new(10.0, 100.0), Pt2::new(190.0, 100.0));
+        // f = 1（画像 1px = 画面 1px）。画面と同じく線の 8px 上。
+        let p = value_label_anchor(a, b, 1.0);
+        assert!((p.x - 100.0).abs() < 1e-9);
+        assert!((p.y - 92.0).abs() < 1e-9, "上側に置く: {p:?}");
+        // 倍率を上げると画面 px のオフセットも比例する。
+        let p = value_label_anchor(a, b, 2.0);
+        assert!((p.y - 84.0).abs() < 1e-9, "16px 上: {p:?}");
+    }
+
+    /// 角度ラベルも画面と同じ向き・距離になること。
+    #[test]
+    fn angle_label_anchor_matches_screen_side() {
+        let (a, v, b) = (
+            Pt2::new(100.0, 0.0),
+            Pt2::new(100.0, 100.0),
+            Pt2::new(200.0, 100.0),
+        );
+        // 二等分線方向は右上。画面の ANGLE_LABEL_OFFSET_PX = 32px。
+        let p = angle_label_anchor(a, v, b, 1.0);
+        assert!((p.x - 122.62741699796952).abs() < 1e-9, "{p:?}");
+        assert!((p.y - 77.37258300203048).abs() < 1e-9, "{p:?}");
+        // 倍率を上げると画面 px のオフセットも比例する。
+        let p = angle_label_anchor(a, v, b, 2.0);
+        assert!((p.x - 145.25483399593904).abs() < 1e-9, "{p:?}");
+        assert!((p.y - 54.74516600406096).abs() < 1e-9, "{p:?}");
     }
 
     /// 現在の表示倍率から、画面と同じアノテーションの大きさになる倍率を

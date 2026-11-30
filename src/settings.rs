@@ -99,6 +99,219 @@ impl Serialize for Language {
     }
 }
 
+/// 測長アノテーション（線・矢印・測定値ラベル）の色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationColor {
+    #[default]
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Magenta,
+    White,
+    Black,
+}
+
+impl AnnotationColor {
+    pub const ALL: [Self; 9] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Cyan,
+        Self::Blue,
+        Self::Magenta,
+        Self::White,
+        Self::Black,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Magenta => "magenta",
+            Self::White => "white",
+            Self::Black => "black",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.code() == code)
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [235, 70, 70],
+            Self::Orange => [255, 150, 60],
+            Self::Yellow => [240, 220, 70],
+            Self::Green => [90, 220, 110],
+            Self::Cyan => [80, 210, 230],
+            Self::Blue => [90, 150, 245],
+            Self::Magenta => [235, 100, 220],
+            Self::White => [245, 245, 245],
+            Self::Black => [0, 0, 0],
+        }
+    }
+
+    pub fn color32(self) -> egui::Color32 {
+        let [r, g, b] = self.rgb();
+        egui::Color32::from_rgb(r, g, b)
+    }
+}
+
+/// 未知の値は既定色（赤）にする。手で書き換えられた設定でも
+/// 他の項目を壊さないようにするため。
+impl<'de> Deserialize<'de> for AnnotationColor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let code = String::deserialize(deserializer)?;
+        Ok(Self::from_code(&code).unwrap_or_default())
+    }
+}
+
+/// RON でも識別子ではなく文字列として保存する（[`Language`] と同じ理由）。
+impl Serialize for AnnotationColor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.code())
+    }
+}
+
+/// 測定値ラベルの背景色。`Transparent` は背景を描かない（従来の挙動）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationBackground {
+    #[default]
+    Transparent,
+    Black,
+    White,
+    Gray,
+    Red,
+    Green,
+    Blue,
+    Yellow,
+}
+
+impl AnnotationBackground {
+    pub const ALL: [Self; 8] = [
+        Self::Transparent,
+        Self::Black,
+        Self::White,
+        Self::Gray,
+        Self::Red,
+        Self::Green,
+        Self::Blue,
+        Self::Yellow,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Transparent => "transparent",
+            Self::Black => "black",
+            Self::White => "white",
+            Self::Gray => "gray",
+            Self::Red => "red",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Yellow => "yellow",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.code() == code)
+    }
+
+    /// 背景色。透明なら `None`（ラベル以外は何も描かない）。
+    pub fn color32(self) -> Option<egui::Color32> {
+        let [r, g, b] = match self {
+            Self::Transparent => return None,
+            Self::Black => [0, 0, 0],
+            Self::White => [255, 255, 255],
+            Self::Gray => [128, 128, 128],
+            Self::Red => [200, 50, 50],
+            Self::Green => [50, 160, 80],
+            Self::Blue => [60, 110, 220],
+            Self::Yellow => [235, 215, 70],
+        };
+        Some(egui::Color32::from_rgb(r, g, b))
+    }
+}
+
+impl<'de> Deserialize<'de> for AnnotationBackground {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let code = String::deserialize(deserializer)?;
+        Ok(Self::from_code(&code).unwrap_or_default())
+    }
+}
+
+impl Serialize for AnnotationBackground {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.code())
+    }
+}
+
+/// 画面と画像出力で共通のアノテーション表示スタイル。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnnotationStyle {
+    /// 測長線・矢印・測定値ラベルの色。
+    pub color: egui::Color32,
+    /// 測定値ラベルの背景色。`None` は透明。
+    pub background: Option<egui::Color32>,
+    /// `#番号` をラベルに含めるか。
+    pub show_numbers: bool,
+    /// フィッティング領域の枠を描くか。
+    pub show_fit_regions: bool,
+}
+
+impl Default for AnnotationStyle {
+    fn default() -> Self {
+        Self {
+            color: AnnotationColor::default().color32(),
+            background: None,
+            show_numbers: true,
+            show_fit_regions: false,
+        }
+    }
+}
+
+impl AnnotationStyle {
+    /// 画面表示用。フィッティング枠と番号は測長モード中だけ常に表示し、
+    /// モード外では設定に従う。
+    pub fn for_screen(settings: &Settings, measure_mode: bool) -> Self {
+        Self {
+            color: settings.annotation_color.color32(),
+            background: settings.annotation_background.color32(),
+            show_numbers: measure_mode || settings.show_numbers_outside_measure,
+            show_fit_regions: measure_mode,
+        }
+    }
+
+    /// 画像出力用。フィッティング枠は出力しない（画面の測長モード外と同じ）。
+    pub fn for_export(settings: &Settings) -> Self {
+        Self {
+            color: settings.annotation_color.color32(),
+            background: settings.annotation_background.color32(),
+            show_numbers: settings.show_numbers_outside_measure,
+            show_fit_regions: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -110,6 +323,12 @@ pub struct Settings {
     /// 最大 [`RECENT_LIMIT`] 件。文字列で持つのは、eframe の保存形式 (RON) を
     /// 素直に往復させるため。
     pub recent: Vec<String>,
+    /// 測長アノテーションの色。
+    pub annotation_color: AnnotationColor,
+    /// 測定値ラベルの背景色。
+    pub annotation_background: AnnotationBackground,
+    /// 測長モード外でも `#番号` を表示するか。
+    pub show_numbers_outside_measure: bool,
 }
 
 impl Default for Settings {
@@ -118,6 +337,9 @@ impl Default for Settings {
             length_digits: DEFAULT_LENGTH_DIGITS,
             language: Language::default(),
             recent: Vec::new(),
+            annotation_color: AnnotationColor::default(),
+            annotation_background: AnnotationBackground::default(),
+            show_numbers_outside_measure: true,
         }
     }
 }
@@ -247,6 +469,78 @@ mod tests {
         let back: Settings = ron::from_str(&ron_text).unwrap();
         assert_eq!(back.language, Language::En);
         assert_eq!(back.length_digits, s.length_digits);
+    }
+
+    /// アノテーション色・背景・番号表示も RON で文字列として往復すること。
+    #[test]
+    fn annotation_settings_ron_roundtrip() {
+        let mut s = Settings::default();
+        assert_eq!(s.annotation_color, AnnotationColor::Red);
+        assert_eq!(s.annotation_background, AnnotationBackground::Transparent);
+        assert!(s.show_numbers_outside_measure, "従来どおり番号を表示");
+
+        s.annotation_color = AnnotationColor::Cyan;
+        s.annotation_background = AnnotationBackground::Black;
+        s.show_numbers_outside_measure = false;
+        let ron_text = ron::to_string(&s).unwrap();
+        assert!(
+            ron_text.contains("annotation_color:\"cyan\""),
+            "got: {ron_text}"
+        );
+        assert!(
+            ron_text.contains("annotation_background:\"black\""),
+            "got: {ron_text}"
+        );
+        let back: Settings = ron::from_str(&ron_text).unwrap();
+        assert_eq!(back.annotation_color, AnnotationColor::Cyan);
+        assert_eq!(back.annotation_background, AnnotationBackground::Black);
+        assert!(!back.show_numbers_outside_measure);
+    }
+
+    /// 手で書き換えられた未知の色は既定値（赤・透明）へ戻し、他の設定は保つこと。
+    #[test]
+    fn unknown_annotation_colors_fall_back() {
+        let s: Settings = ron::from_str(
+            r#"(annotation_color:"chartreuse",annotation_background:"neon",show_numbers_outside_measure:false)"#,
+        )
+        .unwrap();
+        assert_eq!(s.annotation_color, AnnotationColor::Red);
+        assert_eq!(
+            s.annotation_background,
+            AnnotationBackground::Transparent
+        );
+        assert!(!s.show_numbers_outside_measure);
+    }
+
+    /// 画面用スタイルは測長モード中だけ番号とフィッティング枠を表示し、
+    /// 画像出力用は常に枠を出さないこと。
+    #[test]
+    fn annotation_style_follows_measure_mode() {
+        let mut s = Settings::default();
+        let inside = AnnotationStyle::for_screen(&s, true);
+        assert!(inside.show_numbers);
+        assert!(inside.show_fit_regions);
+        assert_eq!(inside.color, AnnotationColor::Red.color32());
+        assert_eq!(inside.background, None);
+
+        let outside = AnnotationStyle::for_screen(&s, false);
+        assert!(outside.show_numbers);
+        assert!(!outside.show_fit_regions);
+        let export = AnnotationStyle::for_export(&s);
+        assert!(export.show_numbers);
+        assert!(!export.show_fit_regions);
+
+        s.show_numbers_outside_measure = false;
+        s.annotation_color = AnnotationColor::Green;
+        s.annotation_background = AnnotationBackground::White;
+        let outside = AnnotationStyle::for_screen(&s, false);
+        assert!(!outside.show_numbers);
+        assert_eq!(outside.color, AnnotationColor::Green.color32());
+        assert_eq!(
+            outside.background,
+            AnnotationBackground::White.color32()
+        );
+        assert!(AnnotationStyle::for_screen(&s, true).show_numbers);
     }
 
     /// 最近使ったファイルは新しい順・重複なし・上限ありで積まれること。

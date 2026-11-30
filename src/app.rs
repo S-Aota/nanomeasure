@@ -17,7 +17,7 @@ use crate::dialogs::{
 use crate::document::{Document, SourceCache, prune_source_cache};
 use crate::measure_mode::MeasureMode;
 use crate::metadata;
-use crate::settings::{Settings, format_length};
+use crate::settings::{AnnotationStyle, Settings, format_length};
 use crate::view::ViewInfo;
 
 const IMAGE_EXTENSIONS: &[&str] = &["tif", "tiff", "png", "jpg", "jpeg", "bmp"];
@@ -853,6 +853,8 @@ impl TemApp {
                 ui.label(t!("help.measure_delete").as_ref());
                 ui.label(t!("help.export_image_note").as_ref());
                 ui.label(t!("help.export_result_note").as_ref());
+                ui.label(t!("help.annotation_settings").as_ref());
+                ui.label(t!("help.fit_region_note").as_ref());
                 ui.label(t!("help.pan_zoom_again").as_ref());
             });
         self.help_open = help_open;
@@ -1354,11 +1356,12 @@ impl TemApp {
         let doc = &self.docs[self.active];
         let skip = self.measure_editing(self.active);
         let digits = self.settings.length_digits;
+        let style = AnnotationStyle::for_export(&self.settings);
         let mut saved = Vec::new();
         for (i, item) in doc.commands.iter().enumerate() {
             let result = match &item.command {
                 Command::ExportImage { .. } => {
-                    crate::export::save_image_export(doc, i, skip, digits)
+                    crate::export::save_image_export(doc, i, skip, digits, style)
                 }
                 Command::ExportResult { format, .. } => match format {
                     ResultFormat::Json => crate::export::save_result_json(doc, i),
@@ -1716,6 +1719,7 @@ impl eframe::App for TemApp {
         // ズーム）をすべて measure_mode 側で処理する。
         let interactive = !self.measure_mode.open;
         let skip = self.measure_editing(index);
+        let style = AnnotationStyle::for_screen(&self.settings, self.measure_mode.open);
         self.last_hover = egui::CentralPanel::no_frame()
             .show(ui, |ui| {
                 let doc = &mut self.docs[index];
@@ -1739,6 +1743,7 @@ impl eframe::App for TemApp {
                             &m.computed,
                             m.scale,
                             self.settings.length_digits,
+                            style,
                         );
                     }
                 }
@@ -1751,6 +1756,7 @@ impl eframe::App for TemApp {
                         &info,
                         doc,
                         self.settings.length_digits,
+                        style,
                     );
                     let hover = self.measure_mode.handle_overlay_input(ui, &info, doc);
                     info.hover_px = hover.hover_px;
@@ -1974,12 +1980,17 @@ mod i18n_tests {
                 "panel.row_hover",
                 "help.measure_duplicate",
                 "help.history_files",
+                "help.annotation_settings",
+                "help.fit_region_note",
                 "cmd.category.input",
                 "cmd.measure",
                 "dlg.ok",
                 "dlg.browse",
                 "dlg.use_current_zoom",
                 "status.no_output_target",
+                "settings.annotation_color",
+                "settings.annotation_background",
+                "settings.show_numbers_outside_measure",
                 "dlg.levels_histogram",
                 "mm.tool.distance",
                 "mm.tool.angle",

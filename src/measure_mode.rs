@@ -28,7 +28,7 @@ use crate::measure::{
     snap_distance,
 };
 use crate::measure_fit::{self, FitRegion, GaussFit};
-use crate::settings::format_length;
+use crate::settings::{AnnotationStyle, format_length};
 use crate::view::ViewInfo;
 
 /// undo / redo スタックの深さ上限。
@@ -61,6 +61,18 @@ pub(crate) const COLOR_REGION_CDF: Color32 = Color32::from_rgb(150, 220, 90); //
 const COLOR_IN_PROGRESS: Color32 = Color32::from_rgb(255, 150, 60);
 /// 範囲選択の枠線（水色）。
 const COLOR_RANGE_FRAME: Color32 = Color32::from_rgb(110, 195, 255);
+
+/// 測定値ラベルの文字サイズ（画面 px）。画像出力でも同じ見た目になるよう、
+/// 出力倍率を掛けて使う。
+pub(crate) const LABEL_FONT_PX: f32 = 12.0;
+/// 二点間測長のラベルを線から離す距離（画面 px）。
+pub(crate) const VALUE_LABEL_OFFSET_PX: f32 = 8.0;
+/// 角度ラベルを頂点から離す距離（画面 px）。
+pub(crate) const ANGLE_LABEL_OFFSET_PX: f32 = 32.0;
+/// ラベル背景の余白（画面 px）。
+pub(crate) const LABEL_BG_PAD_PX: f32 = 2.0;
+/// ラベル背景の角の丸み（画面 px）。
+const LABEL_BG_RADIUS_PX: f32 = 2.0;
 
 pub(crate) fn region_color(mode: FitMode) -> Color32 {
     match mode {
@@ -1683,47 +1695,53 @@ fn to_image(info: &ViewInfo, pos: Pos2) -> Option<Pt2> {
 }
 
 /// 確定済みの測長コマンド（または測長モードの編集中データ）を画像に重ねて描く。
+/// `style` は色・ラベル背景・番号表示・フィッティング枠表示の設定。
 pub fn draw_computed(
     painter: &Painter,
     info: &ViewInfo,
     computed: &ComputedMeasure,
     scale: Option<Scale>,
     digits: u8,
+    style: AnnotationStyle,
 ) {
     if info.image_rect.is_none() {
         return;
     }
     for t in computed.tools.iter() {
-        // フィッティング領域の枠（点線）。色はフィッティング設定で変え、
-        // 符号固定モードは辺ごとに明暗を付けて方向を示す。
-        for region in &t.fit_regions {
-            let pts: Vec<Pos2> = region
-                .corners()
-                .iter()
-                .map(|&c| to_screen(info, c))
-                .collect();
-            let colors = region_edge_colors(region.mode, region.sign);
-            for i in 0..4 {
-                painter.add(egui::Shape::dashed_line(
-                    &[pts[i], pts[(i + 1) % 4]],
-                    Stroke::new(2.5, colors[i]),
-                    6.0,
-                    5.0,
-                ));
+        // フィッティング領域の枠（点線）。測長モード中だけ表示する。
+        // 色はフィッティング設定で変え、符号固定モードは辺ごとに明暗を
+        // 付けて方向を示す。
+        if style.show_fit_regions {
+            for region in &t.fit_regions {
+                let pts: Vec<Pos2> = region
+                    .corners()
+                    .iter()
+                    .map(|&c| to_screen(info, c))
+                    .collect();
+                let colors = region_edge_colors(region.mode, region.sign);
+                for i in 0..4 {
+                    painter.add(egui::Shape::dashed_line(
+                        &[pts[i], pts[(i + 1) % 4]],
+                        Stroke::new(2.5, colors[i]),
+                        6.0,
+                        5.0,
+                    ));
+                }
             }
         }
         match t.kind {
             ToolKind::Distance => {
                 let a = to_screen(info, t.p1);
                 let b = to_screen(info, t.p2);
-                draw_line_and_arrows(painter, a, b, COLOR_DISTANCE);
+                draw_line_and_arrows(painter, a, b, style.color);
                 if let Some(len) = t.length_px {
                     // 番号は結果リストと同じ通し番号（補助線には振らない）。
-                    let text = match computed.number(t.id) {
+                    let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
+                    let text = match number {
                         Some(n) => format!("#{n} {}", format_measurement(len, scale, digits)),
                         None => format_measurement(len, scale, digits),
                     };
-                    draw_value_label(painter, a, b, text, COLOR_DISTANCE);
+                    draw_value_label(painter, a, b, text, style.color, style.background);
                 }
             }
             ToolKind::Angle => {
@@ -1736,14 +1754,15 @@ pub fn draw_computed(
                     ),
                     None => return,
                 };
-                painter.line_segment([a, v], Stroke::new(2.0, COLOR_DISTANCE));
-                painter.line_segment([v, b], Stroke::new(2.0, COLOR_DISTANCE));
+                painter.line_segment([a, v], Stroke::new(2.0, style.color));
+                painter.line_segment([v, b], Stroke::new(2.0, style.color));
                 if let Some(deg) = t.angle_deg {
-                    let text = match computed.number(t.id) {
+                    let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
+                    let text = match number {
                         Some(n) => format!("#{n} {}", format_angle(deg, digits)),
                         None => format_angle(deg, digits),
                     };
-                    draw_angle_label(painter, a, v, b, text, COLOR_DISTANCE);
+                    draw_angle_label(painter, a, v, b, text, style.color, style.background);
                 }
             }
             ToolKind::Boundary => {
@@ -1765,7 +1784,7 @@ pub fn draw_computed(
                     // 補助線は結果リストに出ないので番号は付けない。
                     let sign = if d >= 0.0 { "+" } else { "-" };
                     let text = format!("{sign}{}", format_measurement(d.abs(), scale, digits));
-                    draw_value_label(painter, a, b, text, COLOR_GUIDE);
+                    draw_value_label(painter, a, b, text, COLOR_GUIDE, style.background);
                 }
             }
         }
@@ -1809,7 +1828,14 @@ fn draw_offset_link(painter: &Painter, info: &ViewInfo, src: (Pt2, Pt2), off: (P
 }
 
 /// 線の中点から少し浮かせて測定値を描く。
-fn draw_value_label(painter: &Painter, a: Pos2, b: Pos2, text: String, color: Color32) {
+fn draw_value_label(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    text: String,
+    color: Color32,
+    background: Option<Color32>,
+) {
     let mid = a.to_vec2() + (b - a) * 0.5;
     let d = b - a;
     let n = if d.length() > 1.0 {
@@ -1817,17 +1843,28 @@ fn draw_value_label(painter: &Painter, a: Pos2, b: Pos2, text: String, color: Co
     } else {
         Vec2::Y
     };
-    painter.text(
-        egui::pos2(mid.x + n.x * 8.0, mid.y + n.y * 8.0),
-        Align2::CENTER_BOTTOM,
+    draw_label(
+        painter,
+        egui::pos2(
+            mid.x + n.x * VALUE_LABEL_OFFSET_PX,
+            mid.y + n.y * VALUE_LABEL_OFFSET_PX,
+        ),
         text,
-        FontId::proportional(12.0),
         color,
+        background,
     );
 }
 
 /// 角度のラベル。頂点から二等分線方向へ少し浮かせて描く。
-fn draw_angle_label(painter: &Painter, a: Pos2, v: Pos2, b: Pos2, text: String, color: Color32) {
+fn draw_angle_label(
+    painter: &Painter,
+    a: Pos2,
+    v: Pos2,
+    b: Pos2,
+    text: String,
+    color: Color32,
+    background: Option<Color32>,
+) {
     let (u1, u2) = (a - v, b - v);
     let bisect = {
         let d = u1 / u1.length() + u2 / u2.length();
@@ -1838,13 +1875,37 @@ fn draw_angle_label(painter: &Painter, a: Pos2, v: Pos2, b: Pos2, text: String, 
             -Vec2::Y
         }
     };
-    painter.text(
-        v + bisect * 32.0,
-        Align2::CENTER_BOTTOM,
+    draw_label(
+        painter,
+        v + bisect * ANGLE_LABEL_OFFSET_PX,
         text,
-        FontId::proportional(12.0),
         color,
+        background,
     );
+}
+
+/// 中央下寄せのラベル。背景色が指定されていれば文字の後ろに敷く。
+fn draw_label(
+    painter: &Painter,
+    anchor: Pos2,
+    text: String,
+    color: Color32,
+    background: Option<Color32>,
+) {
+    let galley = painter.layout_no_wrap(text, FontId::proportional(LABEL_FONT_PX), color);
+    let text_rect = Align2::CENTER_BOTTOM.anchor_size(anchor, galley.size());
+    if let Some(background) = background {
+        // 行高全体ではなく、実際に描かれるグリフの範囲に合わせる。
+        // 数字には descent が無いため、行高基準だと下側が余る。
+        let ink = galley.mesh_bounds.translate(text_rect.min.to_vec2());
+        let rect = if ink.is_positive() { ink } else { text_rect };
+        painter.rect_filled(
+            rect.expand(LABEL_BG_PAD_PX),
+            LABEL_BG_RADIUS_PX,
+            background,
+        );
+    }
+    painter.galley(text_rect.min, galley, color);
 }
 
 /// 凸四角形（領域枠）の中に点があるか。
@@ -1947,7 +2008,14 @@ fn distance_to_segment(pos: Pt2, a: Pt2, b: Pt2) -> f64 {
 
 impl MeasureMode {
     /// 測長モード中の編集セッションを描画する（確定済みツール + 作成中ツール）。
-    pub fn draw_session(&mut self, painter: &Painter, info: &ViewInfo, doc: &Document, digits: u8) {
+    pub fn draw_session(
+        &mut self,
+        painter: &Painter,
+        info: &ViewInfo,
+        doc: &Document,
+        digits: u8,
+        style: AnnotationStyle,
+    ) {
         let Some(frame) = doc.input_to(self.index) else {
             return;
         };
@@ -1988,7 +2056,7 @@ impl MeasureMode {
         } else {
             self.computed(&img, scale)
         };
-        draw_computed(painter, info, &computed, scale, digits);
+        draw_computed(painter, info, &computed, scale, digits, style);
 
         // 選択中のツールを橙の太線でハイライトする。
         if let Some(sel) = self.selected
