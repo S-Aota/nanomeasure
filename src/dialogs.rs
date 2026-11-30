@@ -1144,8 +1144,10 @@ fn annotation_color_label(color: AnnotationColor) -> String {
         AnnotationColor::Cyan => t!("settings.color_cyan"),
         AnnotationColor::Blue => t!("settings.color_blue"),
         AnnotationColor::Magenta => t!("settings.color_magenta"),
+        AnnotationColor::Purple => t!("settings.color_purple"),
         AnnotationColor::White => t!("settings.color_white"),
         AnnotationColor::Black => t!("settings.color_black"),
+        AnnotationColor::Unknown => t!("settings.color_orange"),
     }
     .into_owned()
 }
@@ -1162,6 +1164,23 @@ fn annotation_background_label(background: AnnotationBackground) -> String {
         AnnotationBackground::Yellow => t!("settings.bg_yellow"),
     }
     .into_owned()
+}
+
+/// 色のコンボボックス（ラベル + 選択肢）を 1 組描く。
+fn annotation_color_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut AnnotationColor,
+) {
+    ui.label(label);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(annotation_color_label(*value))
+        .show_ui(ui, |ui| {
+            for color in AnnotationColor::ALL {
+                ui.selectable_value(value, color, annotation_color_label(color));
+            }
+        });
 }
 
 /// アプリ全体の設定ウィンドウ。コマンドには紐付かないので、
@@ -1188,18 +1207,26 @@ impl SettingsDialog {
                 );
                 ui.label(t!("settings.length_digits_hint").as_ref());
                 ui.add_space(8.0);
-                ui.label(t!("settings.annotation_color").as_ref());
-                egui::ComboBox::from_id_salt("annotation_color")
-                    .selected_text(annotation_color_label(settings.annotation_color))
-                    .show_ui(ui, |ui| {
-                        for color in AnnotationColor::ALL {
-                            ui.selectable_value(
-                                &mut settings.annotation_color,
-                                color,
-                                annotation_color_label(color),
-                            );
-                        }
-                    });
+                annotation_color_combo(
+                    ui,
+                    "annotation_color",
+                    t!("settings.annotation_color").as_ref(),
+                    &mut settings.annotation_color,
+                );
+                ui.add_space(8.0);
+                annotation_color_combo(
+                    ui,
+                    "measurement_line_color",
+                    t!("settings.measurement_line_color").as_ref(),
+                    &mut settings.measurement_line_color,
+                );
+                ui.add_space(8.0);
+                annotation_color_combo(
+                    ui,
+                    "guide_color",
+                    t!("settings.guide_color").as_ref(),
+                    &mut settings.guide_color,
+                );
                 ui.add_space(8.0);
                 ui.label(t!("settings.annotation_background").as_ref());
                 egui::ComboBox::from_id_salt("annotation_background")

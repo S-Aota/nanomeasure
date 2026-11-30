@@ -29,7 +29,8 @@ use crate::frame::{Frame, Scale};
 use crate::gray::Gray16;
 use crate::measure::{ComputedMeasure, Pt2, ToolKind, format_angle, format_measurement};
 use crate::measure_mode::{
-    ANGLE_LABEL_OFFSET_PX, COLOR_GUIDE, LABEL_BG_PAD_PX, LABEL_FONT_PX, VALUE_LABEL_OFFSET_PX,
+    ANGLE_LABEL_OFFSET_PX, LABEL_BG_PAD_PX, LABEL_FONT_PX, VALUE_LABEL_CENTER_MIN_DY_PX,
+    VALUE_LABEL_OFFSET_PX,
 };
 use crate::settings::AnnotationStyle;
 
@@ -693,12 +694,14 @@ fn draw_computed<P>(
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let color = P::from_screen(style.color);
+    let line_color = P::from_screen(style.line_color);
+    let annotation_color = P::from_screen(style.annotation_color);
+    let guide_color = P::from_screen(style.guide_color);
     let background = style.background.map(P::from_screen);
     for t in computed.tools.iter() {
         match t.kind {
             ToolKind::Distance => {
-                draw_line_and_arrows(img, t.p1, t.p2, f, color);
+                draw_line_and_arrows(img, t.p1, t.p2, f, line_color);
                 if let Some(len) = t.length_px {
                     // 番号は結果リストと同じ通し番号（補助線には振らない）。
                     let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
@@ -706,35 +709,44 @@ fn draw_computed<P>(
                         Some(n) => format!("#{n} {}", format_measurement(len, scale, digits)),
                         None => format_measurement(len, scale, digits),
                     };
+                    let centered = value_label_centered(t.p1, t.p2, f);
                     draw_value_label(
-                        img, font, t.p1, t.p2, text, color, background, f,
+                        img,
+                        font,
+                        t.p1,
+                        t.p2,
+                        text,
+                        annotation_color,
+                        background,
+                        f,
+                        centered,
                     );
                 }
             }
             ToolKind::Boundary => {
                 // 長さは結果リストに出るので、画像中には描かない（画面と同じ）。
-                let guide = P::from_screen(COLOR_GUIDE);
-                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), guide);
+                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), guide_color);
             }
             ToolKind::Offset => {
-                let guide = P::from_screen(COLOR_GUIDE);
                 if let Some(src) = t.source.and_then(|s| computed.by_id(s)) {
-                    draw_offset_link(img, (src.p1, src.p2), (t.p1, t.p2), f, guide);
+                    draw_offset_link(img, (src.p1, src.p2), (t.p1, t.p2), f, guide_color);
                 }
-                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), guide);
+                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), guide_color);
                 if let Some(d) = t.distance_px {
                     // 補助線は結果リストに出ないので番号は付けない。
                     let sign = if d >= 0.0 { "+" } else { "-" };
                     let text = format!("{sign}{}", format_measurement(d.abs(), scale, digits));
-                    draw_value_label(img, font, t.p1, t.p2, text, guide, background, f);
+                    draw_value_label(
+                        img, font, t.p1, t.p2, text, guide_color, background, f, false,
+                    );
                 }
             }
             ToolKind::Angle => {
                 // 頂点 p2 を共有する 2 線分。なす角を二等分線方向に表示する
                 // （画面版と同じ）。
                 let Some(p3) = t.p3 else { continue };
-                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), color);
-                draw_thick_line(img, t.p2, p3, (2.0 * f).max(1.0), color);
+                draw_thick_line(img, t.p1, t.p2, (2.0 * f).max(1.0), line_color);
+                draw_thick_line(img, t.p2, p3, (2.0 * f).max(1.0), line_color);
                 if let Some(deg) = t.angle_deg {
                     let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
                     let text = match number {
@@ -746,7 +758,7 @@ fn draw_computed<P>(
                         font,
                         (t.p1, t.p2, p3),
                         text,
-                        color,
+                        annotation_color,
                         background,
                         f,
                     );
@@ -817,6 +829,7 @@ fn draw_offset_link<P>(
 }
 
 /// 線の中点から少し浮かせて測定値を描く（画面の draw_value_label と同じ位置）。
+/// `centered` のときは中点にラベルの中心を重ねる（急な二点間測長用）。
 fn draw_value_label<P>(
     img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
     font: Option<&FontArc>,
@@ -826,12 +839,23 @@ fn draw_value_label<P>(
     color: P,
     background: Option<P>,
     f: f32,
+    centered: bool,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let anchor = value_label_anchor(a, b, f);
-    draw_label(img, font, anchor, text, color, background, f);
+    let anchor = if centered {
+        (a + b) * 0.5
+    } else {
+        value_label_anchor(a, b, f)
+    };
+    draw_label(img, font, anchor, text, color, background, f, centered);
+}
+
+/// 二点間測長の端点の y 差が画面換算で
+/// `VALUE_LABEL_CENTER_MIN_DY_PX` 以上なら、ラベルを中点中心に置く。
+fn value_label_centered(a: Pt2, b: Pt2, f: f32) -> bool {
+    (b.y - a.y).abs() * f as f64 >= VALUE_LABEL_CENTER_MIN_DY_PX as f64
 }
 
 /// 二点間測長ラベルのアンカー。画面の `draw_value_label` と同じ向き・距離
@@ -864,7 +888,7 @@ fn draw_angle_label<P>(
 {
     let (a, v, b) = pts;
     let anchor = angle_label_anchor(a, v, b, f);
-    draw_label(img, font, anchor, text, color, background, f);
+    draw_label(img, font, anchor, text, color, background, f, false);
 }
 
 /// 角度ラベルのアンカー。頂点から二等分線方向へ `ANGLE_LABEL_OFFSET_PX`
@@ -883,8 +907,8 @@ fn angle_label_anchor(a: Pt2, v: Pt2, b: Pt2, f: f32) -> Pt2 {
     v + bisect * (ANGLE_LABEL_OFFSET_PX * f) as f64
 }
 
-/// 中央下寄せのラベル。`anchor` はテキストの下端中央。
-/// 背景色が指定されていれば文字の後ろに敷く。
+/// ラベル。`centered` なら中点に中心を合わせ、そうでなければ下端中央を
+/// `anchor` に合わせる。背景色が指定されていれば文字の後ろに敷く。
 fn draw_label<P>(
     img: &mut ImageBuffer<P, Vec<P::Subpixel>>,
     font: Option<&FontArc>,
@@ -893,6 +917,7 @@ fn draw_label<P>(
     color: P,
     background: Option<P>,
     f: f32,
+    centered: bool,
 ) where
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
@@ -902,9 +927,14 @@ fn draw_label<P>(
     };
     let px = PxScale::from(LABEL_FONT_PX * f);
     let (w, h) = text_size(px, font, &text);
-    // draw_text_mut の y はテキスト上端。下端を anchor に合わせる。
+    // draw_text_mut の y はテキスト上端。下端（centered なら中心）を
+    // anchor に合わせる。
     let x = (anchor.x - w as f64 * 0.5).round() as i32;
-    let y = (anchor.y - h as f64).round() as i32;
+    let y = if centered {
+        (anchor.y - h as f64 * 0.5).round() as i32
+    } else {
+        (anchor.y - h as f64).round() as i32
+    };
     if let Some(background) = background {
         let pad = (LABEL_BG_PAD_PX * f).round().max(0.0) as i32;
         let ink = text_ink_rect(px, font, &text);
@@ -1464,9 +1494,9 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
-    /// 設定したアノテーション色が画像出力へ反映されること。
+    /// 測定線の色がアノテーション色と独立して画像出力へ反映されること。
     #[test]
-    fn render_uses_annotation_color() {
+    fn render_uses_separate_line_and_annotation_colors() {
         let mut data = MeasureData::default();
         let g = data.group_for_new_measurement(ToolKind::Distance);
         let tool = MeasureTool::Distance {
@@ -1480,14 +1510,20 @@ mod tests {
         let computed = computed_with_tool(tool, &data);
         let img = Gray16::black(200, 200);
         let style = AnnotationStyle {
-            color: crate::settings::AnnotationColor::Green.color32(),
+            line_color: crate::settings::AnnotationColor::Green.color32(),
+            annotation_color: crate::settings::AnnotationColor::Cyan.color32(),
             ..AnnotationStyle::default()
         };
         let out = render(&img, &[(&computed, None)], 1.0, 5, style);
         assert_eq!(
             out.get_pixel(60, 100).0[0],
-            gray_of_line(style.color),
-            "線が設定色になる"
+            gray_of_line(style.line_color),
+            "線が測定線の色になる"
+        );
+        assert_ne!(
+            out.get_pixel(60, 100).0[0],
+            gray_of_line(style.annotation_color),
+            "アノテーション色とは独立"
         );
         assert_ne!(
             out.get_pixel(60, 100).0[0],
@@ -1541,13 +1577,27 @@ mod tests {
     #[test]
     fn value_label_anchor_matches_screen_side() {
         let (a, b) = (Pt2::new(10.0, 100.0), Pt2::new(190.0, 100.0));
-        // f = 1（画像 1px = 画面 1px）。画面と同じく線の 8px 上。
+        // f = 1（画像 1px = 画面 1px）。画面と同じく線の 4px 上。
         let p = value_label_anchor(a, b, 1.0);
         assert!((p.x - 100.0).abs() < 1e-9);
-        assert!((p.y - 92.0).abs() < 1e-9, "上側に置く: {p:?}");
+        assert!((p.y - 96.0).abs() < 1e-9, "上側に置く: {p:?}");
         // 倍率を上げると画面 px のオフセットも比例する。
         let p = value_label_anchor(a, b, 2.0);
-        assert!((p.y - 84.0).abs() < 1e-9, "16px 上: {p:?}");
+        assert!((p.y - 92.0).abs() < 1e-9, "8px 上: {p:?}");
+    }
+
+    /// 端点の y 差が画面換算で 24px 以上ならラベルを中点中心にする。
+    #[test]
+    fn value_label_centered_for_steep_lines() {
+        let a = Pt2::new(100.0, 100.0);
+        // 水平・浅い線は従来どおり上側。
+        assert!(!value_label_centered(a, Pt2::new(200.0, 100.0), 1.0));
+        assert!(!value_label_centered(a, Pt2::new(200.0, 123.0), 1.0));
+        // ちょうど 24px で中心化。
+        assert!(value_label_centered(a, Pt2::new(200.0, 124.0), 1.0));
+        // 表示倍率が 2 なら画像 12px = 画面 24px。
+        assert!(value_label_centered(a, Pt2::new(200.0, 112.0), 2.0));
+        assert!(!value_label_centered(a, Pt2::new(200.0, 111.0), 2.0));
     }
 
     /// 角度ラベルも画面と同じ向き・距離になること。

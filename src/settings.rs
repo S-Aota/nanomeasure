@@ -99,23 +99,27 @@ impl Serialize for Language {
     }
 }
 
-/// 測長アノテーション（線・矢印・測定値ラベル）の色。
+/// アノテーション・測定線・補助線の色設定で使う色パレット。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnnotationColor {
-    #[default]
     Red,
+    #[default]
     Orange,
     Yellow,
     Green,
     Cyan,
     Blue,
     Magenta,
+    Purple,
     White,
     Black,
+    /// 設定ファイルに未知の色名があったときの一時的な値。
+    /// [`Settings::sanitized`] が項目ごとの既定色へ直す。
+    Unknown,
 }
 
 impl AnnotationColor {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Red,
         Self::Orange,
         Self::Yellow,
@@ -123,6 +127,7 @@ impl AnnotationColor {
         Self::Cyan,
         Self::Blue,
         Self::Magenta,
+        Self::Purple,
         Self::White,
         Self::Black,
     ];
@@ -136,12 +141,17 @@ impl AnnotationColor {
             Self::Cyan => "cyan",
             Self::Blue => "blue",
             Self::Magenta => "magenta",
+            Self::Purple => "purple",
             Self::White => "white",
             Self::Black => "black",
+            Self::Unknown => "unknown",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
+        if code == "unknown" {
+            return Some(Self::Unknown);
+        }
         Self::ALL.into_iter().find(|c| c.code() == code)
     }
 
@@ -154,8 +164,10 @@ impl AnnotationColor {
             Self::Cyan => [80, 210, 230],
             Self::Blue => [90, 150, 245],
             Self::Magenta => [235, 100, 220],
+            Self::Purple => [175, 90, 235],
             Self::White => [245, 245, 245],
             Self::Black => [0, 0, 0],
+            Self::Unknown => [255, 150, 60],
         }
     }
 
@@ -165,15 +177,15 @@ impl AnnotationColor {
     }
 }
 
-/// 未知の値は既定色（赤）にする。手で書き換えられた設定でも
-/// 他の項目を壊さないようにするため。
+/// 未知の値は [`AnnotationColor::Unknown`] にし、設定読み込み時に
+/// 項目ごとの既定色へ直す。手で書き換えられた設定でも他の項目を壊さない。
 impl<'de> Deserialize<'de> for AnnotationColor {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let code = String::deserialize(deserializer)?;
-        Ok(Self::from_code(&code).unwrap_or_default())
+        Ok(Self::from_code(&code).unwrap_or(Self::Unknown))
     }
 }
 
@@ -268,8 +280,12 @@ impl Serialize for AnnotationBackground {
 /// 画面と画像出力で共通のアノテーション表示スタイル。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnnotationStyle {
-    /// 測長線・矢印・測定値ラベルの色。
-    pub color: egui::Color32,
+    /// 測定値ラベル（#番号・測定結果）の色。
+    pub annotation_color: egui::Color32,
+    /// 二点間測長・角度の線と矢印の色。
+    pub line_color: egui::Color32,
+    /// 境界線・オフセット線などの補助線の色。
+    pub guide_color: egui::Color32,
     /// 測定値ラベルの背景色。`None` は透明。
     pub background: Option<egui::Color32>,
     /// `#番号` をラベルに含めるか。
@@ -281,7 +297,9 @@ pub struct AnnotationStyle {
 impl Default for AnnotationStyle {
     fn default() -> Self {
         Self {
-            color: AnnotationColor::default().color32(),
+            annotation_color: AnnotationColor::Orange.color32(),
+            line_color: AnnotationColor::Red.color32(),
+            guide_color: AnnotationColor::Purple.color32(),
             background: None,
             show_numbers: true,
             show_fit_regions: false,
@@ -294,7 +312,9 @@ impl AnnotationStyle {
     /// モード外では設定に従う。
     pub fn for_screen(settings: &Settings, measure_mode: bool) -> Self {
         Self {
-            color: settings.annotation_color.color32(),
+            annotation_color: settings.annotation_color.color32(),
+            line_color: settings.measurement_line_color.color32(),
+            guide_color: settings.guide_color.color32(),
             background: settings.annotation_background.color32(),
             show_numbers: measure_mode || settings.show_numbers_outside_measure,
             show_fit_regions: measure_mode,
@@ -304,7 +324,9 @@ impl AnnotationStyle {
     /// 画像出力用。フィッティング枠は出力しない（画面の測長モード外と同じ）。
     pub fn for_export(settings: &Settings) -> Self {
         Self {
-            color: settings.annotation_color.color32(),
+            annotation_color: settings.annotation_color.color32(),
+            line_color: settings.measurement_line_color.color32(),
+            guide_color: settings.guide_color.color32(),
             background: settings.annotation_background.color32(),
             show_numbers: settings.show_numbers_outside_measure,
             show_fit_regions: false,
@@ -323,8 +345,12 @@ pub struct Settings {
     /// 最大 [`RECENT_LIMIT`] 件。文字列で持つのは、eframe の保存形式 (RON) を
     /// 素直に往復させるため。
     pub recent: Vec<String>,
-    /// 測長アノテーションの色。
+    /// 測長アノテーション（測定値ラベル）の色。
     pub annotation_color: AnnotationColor,
+    /// 二点間測長・角度の線と矢印の色。
+    pub measurement_line_color: AnnotationColor,
+    /// 境界線・オフセット線などの補助線の色。
+    pub guide_color: AnnotationColor,
     /// 測定値ラベルの背景色。
     pub annotation_background: AnnotationBackground,
     /// 測長モード外でも `#番号` を表示するか。
@@ -337,7 +363,9 @@ impl Default for Settings {
             length_digits: DEFAULT_LENGTH_DIGITS,
             language: Language::default(),
             recent: Vec::new(),
-            annotation_color: AnnotationColor::default(),
+            annotation_color: AnnotationColor::Orange,
+            measurement_line_color: AnnotationColor::Red,
+            guide_color: AnnotationColor::Purple,
             annotation_background: AnnotationBackground::default(),
             show_numbers_outside_measure: true,
         }
@@ -348,6 +376,15 @@ impl Settings {
     /// 保存ファイルはユーザーが手で書き換えられるので、範囲外の値を直す。
     pub fn sanitized(mut self) -> Self {
         self.length_digits = self.length_digits.clamp(1, 5);
+        if self.annotation_color == AnnotationColor::Unknown {
+            self.annotation_color = AnnotationColor::Orange;
+        }
+        if self.measurement_line_color == AnnotationColor::Unknown {
+            self.measurement_line_color = AnnotationColor::Red;
+        }
+        if self.guide_color == AnnotationColor::Unknown {
+            self.guide_color = AnnotationColor::Purple;
+        }
         // 空文字・重複を落とし、上限件数までに切り詰める。
         let mut seen: Vec<String> = Vec::new();
         self.recent.retain(|path| {
@@ -471,15 +508,20 @@ mod tests {
         assert_eq!(back.length_digits, s.length_digits);
     }
 
-    /// アノテーション色・背景・番号表示も RON で文字列として往復すること。
+    /// アノテーション色・線色・補助線色・背景・番号表示も RON で文字列として
+    /// 往復すること。
     #[test]
     fn annotation_settings_ron_roundtrip() {
         let mut s = Settings::default();
-        assert_eq!(s.annotation_color, AnnotationColor::Red);
+        assert_eq!(s.annotation_color, AnnotationColor::Orange);
+        assert_eq!(s.measurement_line_color, AnnotationColor::Red);
+        assert_eq!(s.guide_color, AnnotationColor::Purple);
         assert_eq!(s.annotation_background, AnnotationBackground::Transparent);
         assert!(s.show_numbers_outside_measure, "従来どおり番号を表示");
 
         s.annotation_color = AnnotationColor::Cyan;
+        s.measurement_line_color = AnnotationColor::Green;
+        s.guide_color = AnnotationColor::Blue;
         s.annotation_background = AnnotationBackground::Black;
         s.show_numbers_outside_measure = false;
         let ron_text = ron::to_string(&s).unwrap();
@@ -488,23 +530,37 @@ mod tests {
             "got: {ron_text}"
         );
         assert!(
+            ron_text.contains("measurement_line_color:\"green\""),
+            "got: {ron_text}"
+        );
+        assert!(
+            ron_text.contains("guide_color:\"blue\""),
+            "got: {ron_text}"
+        );
+        assert!(
             ron_text.contains("annotation_background:\"black\""),
             "got: {ron_text}"
         );
         let back: Settings = ron::from_str(&ron_text).unwrap();
         assert_eq!(back.annotation_color, AnnotationColor::Cyan);
+        assert_eq!(back.measurement_line_color, AnnotationColor::Green);
+        assert_eq!(back.guide_color, AnnotationColor::Blue);
         assert_eq!(back.annotation_background, AnnotationBackground::Black);
         assert!(!back.show_numbers_outside_measure);
     }
 
-    /// 手で書き換えられた未知の色は既定値（赤・透明）へ戻し、他の設定は保つこと。
+    /// 手で書き換えられた未知の色は既定値（オレンジ・赤・紫・透明）へ戻し、
+    /// 他の設定は保つこと。
     #[test]
     fn unknown_annotation_colors_fall_back() {
-        let s: Settings = ron::from_str(
-            r#"(annotation_color:"chartreuse",annotation_background:"neon",show_numbers_outside_measure:false)"#,
+        let s = ron::from_str::<Settings>(
+            r#"(annotation_color:"chartreuse",measurement_line_color:"neon",guide_color:"puce",annotation_background:"glow",show_numbers_outside_measure:false)"#,
         )
-        .unwrap();
-        assert_eq!(s.annotation_color, AnnotationColor::Red);
+        .unwrap()
+        .sanitized();
+        assert_eq!(s.annotation_color, AnnotationColor::Orange);
+        assert_eq!(s.measurement_line_color, AnnotationColor::Red);
+        assert_eq!(s.guide_color, AnnotationColor::Purple);
         assert_eq!(
             s.annotation_background,
             AnnotationBackground::Transparent
@@ -520,7 +576,9 @@ mod tests {
         let inside = AnnotationStyle::for_screen(&s, true);
         assert!(inside.show_numbers);
         assert!(inside.show_fit_regions);
-        assert_eq!(inside.color, AnnotationColor::Red.color32());
+        assert_eq!(inside.annotation_color, AnnotationColor::Orange.color32());
+        assert_eq!(inside.line_color, AnnotationColor::Red.color32());
+        assert_eq!(inside.guide_color, AnnotationColor::Purple.color32());
         assert_eq!(inside.background, None);
 
         let outside = AnnotationStyle::for_screen(&s, false);
@@ -532,10 +590,14 @@ mod tests {
 
         s.show_numbers_outside_measure = false;
         s.annotation_color = AnnotationColor::Green;
+        s.measurement_line_color = AnnotationColor::Yellow;
+        s.guide_color = AnnotationColor::Cyan;
         s.annotation_background = AnnotationBackground::White;
         let outside = AnnotationStyle::for_screen(&s, false);
         assert!(!outside.show_numbers);
-        assert_eq!(outside.color, AnnotationColor::Green.color32());
+        assert_eq!(outside.annotation_color, AnnotationColor::Green.color32());
+        assert_eq!(outside.line_color, AnnotationColor::Yellow.color32());
+        assert_eq!(outside.guide_color, AnnotationColor::Cyan.color32());
         assert_eq!(
             outside.background,
             AnnotationBackground::White.color32()

@@ -1989,6 +1989,8 @@ mod i18n_tests {
                 "dlg.use_current_zoom",
                 "status.no_output_target",
                 "settings.annotation_color",
+                "settings.measurement_line_color",
+                "settings.guide_color",
                 "settings.annotation_background",
                 "settings.show_numbers_outside_measure",
                 "dlg.levels_histogram",

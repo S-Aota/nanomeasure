@@ -66,7 +66,10 @@ const COLOR_RANGE_FRAME: Color32 = Color32::from_rgb(110, 195, 255);
 /// 出力倍率を掛けて使う。
 pub(crate) const LABEL_FONT_PX: f32 = 12.0;
 /// 二点間測長のラベルを線から離す距離（画面 px）。
-pub(crate) const VALUE_LABEL_OFFSET_PX: f32 = 8.0;
+pub(crate) const VALUE_LABEL_OFFSET_PX: f32 = 4.0;
+/// 二点間測長の端点の y 差がこの値（画面 px）以上なら、ラベルを中点の
+/// 中心に重ねて表示する（急な線でラベルが線から離れて見えるのを防ぐ）。
+pub(crate) const VALUE_LABEL_CENTER_MIN_DY_PX: f32 = 24.0;
 /// 角度ラベルを頂点から離す距離（画面 px）。
 pub(crate) const ANGLE_LABEL_OFFSET_PX: f32 = 32.0;
 /// ラベル背景の余白（画面 px）。
@@ -1733,7 +1736,7 @@ pub fn draw_computed(
             ToolKind::Distance => {
                 let a = to_screen(info, t.p1);
                 let b = to_screen(info, t.p2);
-                draw_line_and_arrows(painter, a, b, style.color);
+                draw_line_and_arrows(painter, a, b, style.line_color);
                 if let Some(len) = t.length_px {
                     // 番号は結果リストと同じ通し番号（補助線には振らない）。
                     let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
@@ -1741,7 +1744,16 @@ pub fn draw_computed(
                         Some(n) => format!("#{n} {}", format_measurement(len, scale, digits)),
                         None => format_measurement(len, scale, digits),
                     };
-                    draw_value_label(painter, a, b, text, style.color, style.background);
+                    let centered = (b.y - a.y).abs() >= VALUE_LABEL_CENTER_MIN_DY_PX;
+                    draw_value_label(
+                        painter,
+                        a,
+                        b,
+                        text,
+                        style.annotation_color,
+                        style.background,
+                        centered,
+                    );
                 }
             }
             ToolKind::Angle => {
@@ -1754,37 +1766,59 @@ pub fn draw_computed(
                     ),
                     None => return,
                 };
-                painter.line_segment([a, v], Stroke::new(2.0, style.color));
-                painter.line_segment([v, b], Stroke::new(2.0, style.color));
+                painter.line_segment([a, v], Stroke::new(2.0, style.line_color));
+                painter.line_segment([v, b], Stroke::new(2.0, style.line_color));
                 if let Some(deg) = t.angle_deg {
                     let number = style.show_numbers.then(|| computed.number(t.id)).flatten();
                     let text = match number {
                         Some(n) => format!("#{n} {}", format_angle(deg, digits)),
                         None => format_angle(deg, digits),
                     };
-                    draw_angle_label(painter, a, v, b, text, style.color, style.background);
+                    draw_angle_label(
+                        painter,
+                        a,
+                        v,
+                        b,
+                        text,
+                        style.annotation_color,
+                        style.background,
+                    );
                 }
             }
             ToolKind::Boundary => {
                 // 長さは結果リストに出るので、画像中には描かない。
                 let a = to_screen(info, t.p1);
                 let b = to_screen(info, t.p2);
-                painter.line_segment([a, b], Stroke::new(2.0, COLOR_GUIDE));
+                painter.line_segment([a, b], Stroke::new(2.0, style.guide_color));
             }
             ToolKind::Offset => {
                 // 元の境界線と同じ長さの線分。元の境界線の中点から矢印で
                 // 関係を示し、オフセット距離を画像中に表示する。
                 if let Some(src) = t.source.and_then(|s| computed.by_id(s)) {
-                    draw_offset_link(painter, info, (src.p1, src.p2), (t.p1, t.p2));
+                    draw_offset_link(
+                        painter,
+                        info,
+                        (src.p1, src.p2),
+                        (t.p1, t.p2),
+                        style.guide_color,
+                    );
                 }
                 let a = to_screen(info, t.p1);
                 let b = to_screen(info, t.p2);
-                painter.line_segment([a, b], Stroke::new(2.0, COLOR_GUIDE));
+                painter.line_segment([a, b], Stroke::new(2.0, style.guide_color));
                 if let Some(d) = t.distance_px {
                     // 補助線は結果リストに出ないので番号は付けない。
                     let sign = if d >= 0.0 { "+" } else { "-" };
                     let text = format!("{sign}{}", format_measurement(d.abs(), scale, digits));
-                    draw_value_label(painter, a, b, text, COLOR_GUIDE, style.background);
+                    draw_value_label(
+                        painter,
+                        a,
+                        b,
+                        text,
+                        style.guide_color,
+                        style.background,
+                        false,
+                    );
                 }
             }
         }
@@ -1815,7 +1849,13 @@ fn draw_arrow_head(painter: &Painter, tip: Pos2, dir: Vec2, color: Color32) {
 }
 
 /// オフセット線と元の境界線の関係を示す矢印（元の中点 → オフセット線の中点）。
-fn draw_offset_link(painter: &Painter, info: &ViewInfo, src: (Pt2, Pt2), off: (Pt2, Pt2)) {
+fn draw_offset_link(
+    painter: &Painter,
+    info: &ViewInfo,
+    src: (Pt2, Pt2),
+    off: (Pt2, Pt2),
+    color: Color32,
+) {
     let sm = (src.0 + src.1) * 0.5;
     let om = (off.0 + off.1) * 0.5;
     let (a, b) = (to_screen(info, sm), to_screen(info, om));
@@ -1823,11 +1863,12 @@ fn draw_offset_link(painter: &Painter, info: &ViewInfo, src: (Pt2, Pt2), off: (P
     if (a - b).length() < 2.0 {
         return;
     }
-    painter.line_segment([a, b], Stroke::new(1.0, COLOR_GUIDE));
-    draw_arrow_head(painter, b, a - b, COLOR_GUIDE);
+    painter.line_segment([a, b], Stroke::new(1.0, color));
+    draw_arrow_head(painter, b, a - b, color);
 }
 
-/// 線の中点から少し浮かせて測定値を描く。
+/// 線の中点から少し浮かせて測定値を描く。`centered` のときは中点に
+/// ラベルの中心を重ねる（急な二点間測長用）。
 fn draw_value_label(
     painter: &Painter,
     a: Pos2,
@@ -1835,23 +1876,27 @@ fn draw_value_label(
     text: String,
     color: Color32,
     background: Option<Color32>,
+    centered: bool,
 ) {
     let mid = a.to_vec2() + (b - a) * 0.5;
-    let d = b - a;
-    let n = if d.length() > 1.0 {
-        d.rot90() / d.length()
+    let anchor = if centered {
+        mid
     } else {
-        Vec2::Y
+        let d = b - a;
+        let n = if d.length() > 1.0 {
+            d.rot90() / d.length()
+        } else {
+            Vec2::Y
+        };
+        mid + n * VALUE_LABEL_OFFSET_PX
     };
     draw_label(
         painter,
-        egui::pos2(
-            mid.x + n.x * VALUE_LABEL_OFFSET_PX,
-            mid.y + n.y * VALUE_LABEL_OFFSET_PX,
-        ),
+        egui::pos2(anchor.x, anchor.y),
         text,
         color,
         background,
+        centered,
     );
 }
 
@@ -1881,19 +1926,27 @@ fn draw_angle_label(
         text,
         color,
         background,
+        false,
     );
 }
 
-/// 中央下寄せのラベル。背景色が指定されていれば文字の後ろに敷く。
+/// ラベル。`centered` なら中点に中心を合わせ、そうでなければ下端中央を
+/// `anchor` に合わせる。背景色が指定されていれば文字の後ろに敷く。
 fn draw_label(
     painter: &Painter,
     anchor: Pos2,
     text: String,
     color: Color32,
     background: Option<Color32>,
+    centered: bool,
 ) {
     let galley = painter.layout_no_wrap(text, FontId::proportional(LABEL_FONT_PX), color);
-    let text_rect = Align2::CENTER_BOTTOM.anchor_size(anchor, galley.size());
+    let align = if centered {
+        Align2::CENTER_CENTER
+    } else {
+        Align2::CENTER_BOTTOM
+    };
+    let text_rect = align.anchor_size(anchor, galley.size());
     if let Some(background) = background {
         // 行高全体ではなく、実際に描かれるグリフの範囲に合わせる。
         // 数字には descent が無いため、行高基準だと下側が余る。
@@ -2151,7 +2204,7 @@ impl MeasureMode {
                     let n = (t.p2 - t.p1).normalize().perp();
                     let (pa, pb) = (t.p1 + n * distance, t.p2 + n * distance);
                     // プレビューにも元境界線との関係を示す矢印を出す。
-                    draw_offset_link(painter, info, (t.p1, t.p2), (pa, pb));
+                    draw_offset_link(painter, info, (t.p1, t.p2), (pa, pb), style.guide_color);
                     painter.line_segment(
                         [to_screen(info, pa), to_screen(info, pb)],
                         Stroke::new(2.0, COLOR_IN_PROGRESS),
