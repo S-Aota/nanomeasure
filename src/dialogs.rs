@@ -4,6 +4,7 @@
 //! 調整中の結果がそのまま画像表示に反映される（ライブプレビュー）。
 //! キャンセル時は元の値に戻し、新規追加分だったコマンドは取り除く。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Color32, Context, Sense, Vec2};
@@ -25,6 +26,31 @@ pub(crate) fn set_command(doc: &mut Document, index: usize, cmd: Command) {
         item.command = cmd;
         doc.invalidate_from(index);
     }
+}
+
+/// 出力先をファイルブラウザで選ぶ。初期位置・初期ファイル名は、現在の
+/// 出力テンプレートを画像パスで解決したもの。キャンセルなら `None`。
+fn browse_output_path(
+    doc: &Document,
+    index: usize,
+    template: &str,
+    default_template: &str,
+    title: &str,
+    filters: &[(&str, &[&str])],
+) -> Option<PathBuf> {
+    let resolved =
+        crate::export::dialog_output_path(template, default_template, doc.image_path_at(index));
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    for &(name, extensions) in filters {
+        dialog = dialog.add_filter(name, extensions);
+    }
+    if let Some(dir) = resolved.parent().filter(|p| p.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = resolved.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+    dialog.save_file()
 }
 
 // -------------------------------------------------------------- スケール設定
@@ -614,7 +640,7 @@ impl ExportDialog {
     }
 
     /// ウィンドウを表示する。「決定」はコマンドを確定するだけで、
-    /// ファイル保存は「再計算」(F5) のときに行う。
+    /// ファイル保存は「出力」(F5) のときに行う。
     pub fn show(&mut self, ctx: &Context, doc: &mut Document) {
         if !self.open {
             return;
@@ -633,16 +659,35 @@ impl ExportDialog {
             .open(&mut window_open)
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(540.0)
             .show(ctx, |ui| {
                 ui.label(t!("dlg.export_intro").as_ref());
                 ui.label(t!("dlg.export_ext").as_ref());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(t!("dlg.output_path").as_ref());
+                    if ui
+                        .button(t!("dlg.browse").as_ref())
+                        .on_hover_text(t!("dlg.browse_hover").as_ref())
+                        .clicked()
+                        && let Some(path) = browse_output_path(
+                            doc,
+                            index,
+                            &self.output,
+                            crate::export::DEFAULT_EXPORT_PATH,
+                            t!("dialogs.title_choose_export").as_ref(),
+                            &[
+                                ("PNG", &["png"]),
+                                ("TIFF", &["tif", "tiff"]),
+                                ("JPEG", &["jpg", "jpeg"]),
+                            ],
+                        )
+                    {
+                        self.output = path.to_string_lossy().into_owned();
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.output)
-                            .desired_width(330.0)
+                            .desired_width(310.0)
                             .hint_text(crate::export::DEFAULT_EXPORT_PATH),
                     );
                 });
@@ -663,10 +708,26 @@ impl ExportDialog {
                 ui.checkbox(&mut self.color, t!("dlg.export_color").as_ref())
                     .on_hover_text(t!("dlg.export_color_hover").as_ref());
                 ui.add_space(8.0);
-                ui.add(
-                    egui::Slider::new(&mut self.annotation_scale, 0.5..=8.0)
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.annotation_scale,
+                            crate::export::ANNOTATION_SCALE_MIN
+                                ..=crate::export::ANNOTATION_SCALE_MAX,
+                        )
+                        .logarithmic(true)
                         .text(t!("dlg.annotation_scale").as_ref()),
-                );
+                    );
+                    if ui
+                        .button(t!("dlg.use_current_zoom").as_ref())
+                        .on_hover_text(t!("dlg.use_current_zoom_hover").as_ref())
+                        .clicked()
+                        && let Some(img) = doc.image()
+                    {
+                        self.annotation_scale =
+                            crate::export::annotation_scale_for_display(doc.view.zoom, img);
+                    }
+                });
                 ui.label(t!("dlg.annotation_scale_hint").as_ref());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -762,7 +823,7 @@ impl ExportResultDialog {
     }
 
     /// ウィンドウを表示する。「決定」はコマンドを確定するだけで、
-    /// ファイル保存は「再計算」(F5) のときに行う。
+    /// ファイル保存は「出力」(F5) のときに行う。
     pub fn show(&mut self, ctx: &Context, doc: &mut Document) {
         if !self.open {
             return;
@@ -781,20 +842,50 @@ impl ExportResultDialog {
             .open(&mut window_open)
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(540.0)
             .show(ctx, |ui| {
                 ui.label(t!("dlg.result_intro").as_ref());
                 ui.add_space(8.0);
+                let default_template = match self.format {
+                    ResultFormat::Json => crate::export::DEFAULT_RESULT_PATH,
+                    ResultFormat::Csv => crate::export::DEFAULT_CSV_PATH,
+                };
+                let filters: &[(&str, &[&str])] = match self.format {
+                    ResultFormat::Json => &[("JSON", &["json"])],
+                    ResultFormat::Csv => &[("CSV", &["csv"])],
+                };
                 ui.horizontal(|ui| {
                     ui.label(t!("dlg.output_path").as_ref());
-                    let hint = match self.format {
-                        ResultFormat::Json => crate::export::DEFAULT_RESULT_PATH,
-                        ResultFormat::Csv => crate::export::DEFAULT_CSV_PATH,
-                    };
+                    if ui
+                        .button(t!("dlg.browse").as_ref())
+                        .on_hover_text(t!("dlg.browse_hover").as_ref())
+                        .clicked()
+                        && let Some(path) = browse_output_path(
+                            doc,
+                            index,
+                            &self.output,
+                            default_template,
+                            t!("dialogs.title_choose_result").as_ref(),
+                            filters,
+                        )
+                    {
+                        // 選んだ拡張子に形式を合わせる（JSON を .csv に書く事故を防ぐ）。
+                        match path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .as_deref()
+                        {
+                            Some("csv") => self.format = ResultFormat::Csv,
+                            Some("json") => self.format = ResultFormat::Json,
+                            _ => {}
+                        }
+                        self.output = path.to_string_lossy().into_owned();
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.output)
-                            .desired_width(330.0)
-                            .hint_text(hint),
+                            .desired_width(310.0)
+                            .hint_text(default_template),
                     );
                 });
                 ui.label(t!("dlg.template_hint").as_ref());
@@ -822,12 +913,7 @@ impl ExportResultDialog {
                             ResultFormat::Csv => (".csv", ".json"),
                             ResultFormat::Json => (".json", ".csv"),
                         };
-                        if self
-                            .output
-                            .trim_end()
-                            .to_ascii_lowercase()
-                            .ends_with(other)
-                        {
+                        if self.output.trim_end().to_ascii_lowercase().ends_with(other) {
                             let cut = self.output[..self.output.len() - other.len()].to_owned();
                             self.output = format!("{cut}{ext}");
                         }

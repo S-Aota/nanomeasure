@@ -39,6 +39,11 @@ pub const DEFAULT_CSV_PATH: &str = "{dir}/{filename}_result.csv";
 /// 対応している出力形式の拡張子。拡張子の大文字小文字は無視する。
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["tif", "tiff", "png", "jpg", "jpeg"];
 
+/// アノテーション倍率（スライダー）の下限・上限。
+/// 画面表示に合わせた倍率もこの範囲へ丸めてスライダーへ反映する。
+pub const ANNOTATION_SCALE_MIN: f32 = 0.1;
+pub const ANNOTATION_SCALE_MAX: f32 = 16.0;
+
 /// 出力形式として対応している拡張子か。
 pub fn validate_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -561,6 +566,44 @@ pub fn save_result_csv(doc: &Document, index: usize) -> Result<Option<PathBuf>, 
     Ok(Some(path))
 }
 
+/// 出力ダイアログの「参照...」で使う初期パス。`template` が空なら
+/// `default_template` を使い、画像パスが分かれば `{dir}` / `{filename}` を
+/// 解決する。画像が無いときはプレースホルダーを仮の名前に置き換える。
+pub fn dialog_output_path(
+    template: &str,
+    default_template: &str,
+    img_path: Option<&Path>,
+) -> PathBuf {
+    let template = if template.trim().is_empty() {
+        default_template
+    } else {
+        template.trim()
+    };
+    match img_path {
+        Some(img_path) => resolve_output_path(template, img_path),
+        None => PathBuf::from(
+            template
+                .replace("{dir}/", "")
+                .replace("{filename}", "image"),
+        ),
+    }
+}
+
+/// 現在の表示倍率 `zoom` の画面と同じ見た目で出力するための
+/// アノテーション倍率（スライダーに入れる値）。
+///
+/// 画面のアノテーションは表示倍率によらず一定の画面 px（線 2px・文字 12px）
+/// で描かれる。出力は画像 px に描くので、画面と同じ見た目にするには
+/// 画像上で `1 / zoom` の大きさにすればよい。出力側は解像度に応じた
+/// [`base_scale`] を自動で掛けるため、スライダー値はそれを打ち消した
+/// `1 / (zoom * base_scale)` になる。スライダーの範囲外は丸める。
+pub fn annotation_scale_for_display(zoom: f32, img: &Gray16) -> f32 {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return 1.0;
+    }
+    (1.0 / (zoom * base_scale(img))).clamp(ANNOTATION_SCALE_MIN, ANNOTATION_SCALE_MAX)
+}
+
 /// `{dir}` / `{filename}` を画像パスから解決する（画像出力コマンドでも共用）。
 pub(crate) fn resolve_output_path(template: &str, img_path: &Path) -> PathBuf {
     let dir = img_path
@@ -592,7 +635,7 @@ fn draw_overlays<P>(
     P: AnnotationPixel,
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let f = base_scale(src) * annotation_scale.clamp(0.25, 8.0);
+    let f = base_scale(src) * annotation_scale.clamp(ANNOTATION_SCALE_MIN, ANNOTATION_SCALE_MAX);
     let font = font();
     for (computed, scale) in overlays {
         draw_computed(img, computed, *scale, f, font.as_ref(), digits);
@@ -1350,5 +1393,51 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&img_path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// 現在の表示倍率から、画面と同じアノテーションの大きさになる倍率を
+    /// 逆算できること。画面は常に線 2px・文字 12px なので、出力画像上では
+    /// 1 / zoom の大きさになる（倍率は自動調整の base_scale を打ち消す）。
+    #[test]
+    fn display_annotation_scale_matches_screen_size() {
+        // 1024px なら base_scale = 1。
+        let img = Gray16::black(1024, 1024);
+        assert!((annotation_scale_for_display(1.0, &img) - 1.0).abs() < 1e-6);
+        assert!((annotation_scale_for_display(2.0, &img) - 0.5).abs() < 1e-6);
+        assert!((annotation_scale_for_display(0.5, &img) - 2.0).abs() < 1e-6);
+        // 2048px なら base_scale = 2。自動調整ぶんを打ち消して 1 / zoom になる。
+        let img = Gray16::black(2048, 2048);
+        assert!((annotation_scale_for_display(1.0, &img) - 0.5).abs() < 1e-6);
+        assert!((annotation_scale_for_display(4.0, &img) - 0.125).abs() < 1e-6);
+        // スライダーの範囲外は丸める。
+        assert_eq!(
+            annotation_scale_for_display(0.001, &img),
+            ANNOTATION_SCALE_MAX
+        );
+        assert_eq!(
+            annotation_scale_for_display(1000.0, &img),
+            ANNOTATION_SCALE_MIN
+        );
+        // 不正な倍率は既定値にする。
+        assert_eq!(annotation_scale_for_display(0.0, &img), 1.0);
+    }
+
+    /// 「参照...」の初期パスが、テンプレートを画像パスで解決したものに
+    /// なること（テンプレートが空なら既定値、画像が無ければ仮の名前）。
+    #[test]
+    fn dialog_output_path_uses_template_and_default() {
+        let img = Path::new("C:/data/sample.tif");
+        assert_eq!(
+            dialog_output_path("", DEFAULT_EXPORT_PATH, Some(img)),
+            PathBuf::from("C:/data/sample_result.jpg")
+        );
+        assert_eq!(
+            dialog_output_path("out.png", DEFAULT_EXPORT_PATH, Some(img)),
+            PathBuf::from("out.png")
+        );
+        assert_eq!(
+            dialog_output_path("", DEFAULT_RESULT_PATH, None),
+            PathBuf::from("image_result.json")
+        );
     }
 }

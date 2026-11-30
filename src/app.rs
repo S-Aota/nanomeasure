@@ -42,7 +42,8 @@ enum Action {
     ClearSelection,
     CopyCommands,
     PasteCommands,
-    Recompute,
+    /// 画像出力・結果出力コマンドのファイル保存だけを行う（表示は常に最新）。
+    ExportOutputs,
     ReloadSources,
     /// 上書き保存。ファイルが無ければ「名前を付けて保存」になる。
     Save,
@@ -430,11 +431,13 @@ impl TemApp {
 
                     ui.separator();
                     if ui
-                        .add(egui::Button::new(t!("menu.recompute").as_ref()).shortcut_text("F5"))
-                        .on_hover_text(t!("menu.recompute_hover").as_ref())
+                        .add(
+                            egui::Button::new(t!("menu.export_files").as_ref()).shortcut_text("F5"),
+                        )
+                        .on_hover_text(t!("menu.export_files_hover").as_ref())
                         .clicked()
                     {
-                        actions.push(Action::Recompute);
+                        actions.push(Action::ExportOutputs);
                         ui.close();
                     }
                     if ui
@@ -623,7 +626,6 @@ impl TemApp {
             );
             return;
         }
-        let dirty = self.doc().is_dirty();
         let has_selection = self.doc().has_selection();
         let can_paste = !self.clipboard.is_empty();
 
@@ -639,32 +641,14 @@ impl TemApp {
                     .show(ui, |ui| {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            // 未反映の変更があるときだけ、ボタンを目立つ色にする。
-                            let button = if dirty {
-                                egui::Button::new(
-                                    egui::RichText::new(t!("menu.recompute"))
-                                        .strong()
-                                        .color(egui::Color32::BLACK),
-                                )
-                                .fill(egui::Color32::from_rgb(235, 165, 60))
-                            } else {
-                                egui::Button::new(t!("menu.recompute").as_ref())
-                            };
-                            let hint = if dirty {
-                                t!("panel.dirty_hint")
-                            } else {
-                                t!("panel.up_to_date")
-                            };
-                            if ui.add(button).on_hover_text(hint.as_ref()).clicked() {
-                                actions.push(Action::Recompute);
+                            if ui
+                                .add(egui::Button::new(t!("menu.export_files").as_ref()))
+                                .on_hover_text(t!("panel.output_hover").as_ref())
+                                .clicked()
+                            {
+                                actions.push(Action::ExportOutputs);
                             }
                             ui.label(t!("panel.processes").as_ref());
-                            if dirty {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(235, 165, 60),
-                                    t!("panel.not_applied").as_ref(),
-                                );
-                            }
                         });
                         ui.horizontal(|ui| {
                             if ui
@@ -844,10 +828,10 @@ impl TemApp {
                 ui.label(t!("help.paste_position").as_ref());
                 ui.label(t!("help.category_order").as_ref());
                 ui.separator();
-                ui.label(t!("help.recompute_note").as_ref());
+                ui.label(t!("help.live_update").as_ref());
                 ui.label(t!("help.preview_note").as_ref());
                 ui.label(t!("help.change_insert_file").as_ref());
-                ui.label(t!("help.export_on_recompute").as_ref());
+                ui.label(t!("help.export_note").as_ref());
                 ui.label(t!("help.reload_sources").as_ref());
                 ui.separator();
                 ui.label(t!("help.auto_scale").as_ref());
@@ -1016,16 +1000,13 @@ impl TemApp {
             Action::ClearSelection => self.doc_mut().clear_selection(),
             Action::CopyCommands => self.copy_commands(),
             Action::PasteCommands => self.paste_commands(),
-            Action::Recompute => {
+            Action::ExportOutputs => {
+                // 表示は常に最新に保たれているので、ここではファイル出力だけを
+                // 行う。万一未反映の変更が残っていれば、出力前に計算しておく。
                 let active = self.active;
-                let dirty = self.docs[active].is_dirty();
-                self.docs[active].recompute(&mut self.cache);
-                self.status = if dirty {
-                    t!("status.executed").into_owned()
-                } else {
-                    t!("status.no_changes").into_owned()
-                };
-                // ファイル出力は副作用なので、このボタン（F5）を押したときだけ行う。
+                if self.docs[active].is_dirty() {
+                    self.docs[active].recompute(&mut self.cache);
+                }
                 self.run_exports();
                 ctx.request_repaint();
             }
@@ -1395,6 +1376,8 @@ impl TemApp {
             }
         }
         if saved.is_empty() {
+            self.error = None;
+            self.status = t!("status.no_output_target").into_owned();
             return;
         }
         self.error = None;
@@ -1598,7 +1581,7 @@ impl TemApp {
         }
     }
 
-    /// コピー / 貼り付け / 保存 / 再計算のキーボード操作。
+    /// コピー / 貼り付け / 保存 / 出力のキーボード操作。
     /// ダイアログの入力欄と取り合わないよう、ダイアログ表示中は拾わない。
     fn handle_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         if self.dialog_open() || self.pending_close.is_some() {
@@ -1618,7 +1601,7 @@ impl TemApp {
             egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
         const CLOSE_TAB: egui::KeyboardShortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
-        const RECOMPUTE: egui::KeyboardShortcut =
+        const EXPORT_OUTPUTS: egui::KeyboardShortcut =
             egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
 
         if ctx.input_mut(|i| i.consume_shortcut(&COPY)) {
@@ -1639,8 +1622,8 @@ impl TemApp {
         if ctx.input_mut(|i| i.consume_shortcut(&CLOSE_TAB)) {
             actions.push(Action::CloseTab(self.active));
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&RECOMPUTE)) {
-            actions.push(Action::Recompute);
+        if ctx.input_mut(|i| i.consume_shortcut(&EXPORT_OUTPUTS)) {
+            actions.push(Action::ExportOutputs);
         }
     }
 
@@ -1707,13 +1690,10 @@ impl eframe::App for TemApp {
             self.status = t!("status.measure_mode_ended").into_owned();
         }
 
-        // 自動で計算するのは次の 2 つの場合だけ。それ以外の変更（並べ替え・
-        // 有効無効の切り替え・削除・貼り付け）は「再計算」を押すまで待つ。
-        //   - まだ一度も結果が出ていないタブ（開いた直後で何も表示できない）
-        //   - パラメータ調整ダイアログを開いている間（プレビューのため）
-        let preview = self.dialog_open();
+        // コマンドの変更（並べ替え・有効無効・削除・貼り付け・パラメータ編集）は
+        // すべて次のフレームで即時反映する。ファイル出力だけを「出力」(F5) で行う。
         let doc = &mut self.docs[self.active];
-        if doc.is_dirty() && (preview || doc.result().is_none()) {
+        if doc.is_dirty() {
             doc.recompute(&mut self.cache);
         }
 
@@ -1821,13 +1801,6 @@ impl eframe::App for TemApp {
                 self.tab_switch_warning = None;
             }
         }
-        // このフレームでダイアログ・測長モードが閉じたら（決定・キャンセル
-        // どちらも）、最後の値で計算し直しておく。キャンセルで元に戻した値が
-        // F5 を押すまで表示に反映されない、ということを防ぐ。
-        if preview && !self.dialog_open() && self.docs[index].is_dirty() {
-            self.docs[index].recompute(&mut self.cache);
-        }
-
         for action in actions {
             self.handle(&ctx, action);
         }
@@ -1981,6 +1954,8 @@ mod i18n_tests {
             for key in [
                 "menu.file",
                 "menu.save",
+                "menu.export_files",
+                "menu.export_files_hover",
                 "menu.save_as",
                 "menu.save_hover",
                 "menu.recent",
@@ -2002,6 +1977,9 @@ mod i18n_tests {
                 "cmd.category.input",
                 "cmd.measure",
                 "dlg.ok",
+                "dlg.browse",
+                "dlg.use_current_zoom",
+                "status.no_output_target",
                 "dlg.levels_histogram",
                 "mm.tool.distance",
                 "mm.tool.angle",
@@ -2015,6 +1993,8 @@ mod i18n_tests {
                 "view.drop_hint",
                 "fonts.not_found",
                 "dialogs.filter_reg",
+                "dialogs.title_choose_export",
+                "dialogs.title_choose_result",
                 "assoc.title",
                 "assoc.intro",
                 "assoc.step1",
