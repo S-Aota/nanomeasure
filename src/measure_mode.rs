@@ -264,6 +264,8 @@ enum FitPopupTarget {
 /// 結果リストの UI から集めた操作（描画中は data を借りているため後処理する）。
 enum ResultAction {
     SelectNewGroup,
+    /// "new group" のダブルクリック: 空のグループを作成して名前編集を始める。
+    NewGroupAndRename,
     SelectGroup(u64),
     BeginRename(u64),
     Rename(u64, String),
@@ -596,6 +598,11 @@ impl MeasureMode {
         self.data = snap.data;
         self.range_selection = snap.range_selection;
         self.range_state = None;
+        // undo / redo で名前編集中のグループが消えたら、編集状態も解除する。
+        if self.rename.is_some_and(|gid| !self.data.has_group(gid)) {
+            self.rename = None;
+            self.rename_text.clear();
+        }
         self.apply_change(doc);
     }
 
@@ -623,16 +630,7 @@ impl MeasureMode {
             .default_size(300.0)
             .min_size(220.0)
             .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.strong(t!("mm.panel_title").as_ref());
-                ui.separator();
-
-                self.settings_ui(ui, doc);
-                ui.separator();
-                self.tools_ui(ui, doc, digits);
-                ui.separator();
-
-                // 決定・キャンセルは最下部に固定し、残りの高さを結果リストに使う。
+                // 決定・キャンセルは常に見えるよう最下部に固定する。
                 egui::Panel::bottom("measure_confirm_buttons").show(ui, |ui| {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -647,7 +645,22 @@ impl MeasureMode {
                     ui.weak(t!("mm.live_hint").as_ref());
                     ui.add_space(2.0);
                 });
-                self.results_ui(ui, doc, digits);
+
+                // 残りは 1 つのスクロール領域にまとめる。ウィンドウが低くても
+                // 設定・ツール・結果を見切れずにスクロールできる。
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        ui.strong(t!("mm.panel_title").as_ref());
+                        ui.separator();
+
+                        self.settings_ui(ui, doc);
+                        ui.separator();
+                        self.tools_ui(ui, doc, digits);
+                        ui.separator();
+                        self.results_ui(ui, doc, digits);
+                    });
             });
 
         if confirmed {
@@ -1012,226 +1025,233 @@ impl MeasureMode {
         let computed = self.computed_or_drag(&img, scale);
         let mut actions = Vec::new();
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // 特殊行 "new group"。チェックされていたら新測定でグループ生成。
-                if ui
-                    .radio(self.data.active_group.is_none(), "new group")
-                    .clicked()
-                {
-                    actions.push(ResultAction::SelectNewGroup);
-                }
+        // 特殊行 "new group"。チェックされていたら新測定でグループ生成。
+        // ダブルクリックでは空のグループを作り、その名前の編集を始める。
+        let new_group = ui
+            .radio(self.data.active_group.is_none(), "new group")
+            .on_hover_text(t!("mm.new_group_hover").as_ref());
+        if new_group.double_clicked() {
+            actions.push(ResultAction::NewGroupAndRename);
+        } else if new_group.clicked() {
+            actions.push(ResultAction::SelectNewGroup);
+        }
 
-                for (gi, g) in self.data.groups.iter().enumerate() {
-                    let gid = g.id;
-                    let selected = self.data.active_group == Some(gid);
-                    ui.horizontal(|ui| {
-                        if ui.radio(selected, "").clicked() {
-                            actions.push(ResultAction::SelectGroup(gid));
+        for (gi, g) in self.data.groups.iter().enumerate() {
+            let gid = g.id;
+            let selected = self.data.active_group == Some(gid);
+            ui.horizontal(|ui| {
+                if ui.radio(selected, "").clicked() {
+                    actions.push(ResultAction::SelectGroup(gid));
+                }
+                if self.rename == Some(gid) {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.rename_text).desired_width(110.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        actions.push(ResultAction::Rename(
+                            gid,
+                            self.rename_text.trim().to_owned(),
+                        ));
+                    } else if resp.lost_focus() {
+                        // Enter 以外（Esc やクリック逸れ）は名前変更を取り消す。
+                        actions.push(ResultAction::Rename(gid, String::new()));
+                    }
+                } else {
+                    let name = if g.name.is_empty() {
+                        t!("mm.unnamed").into_owned()
+                    } else {
+                        g.name.clone()
+                    };
+                    let resp = ui
+                        .add(egui::Label::new(name).sense(egui::Sense::click()))
+                        .on_hover_text(t!("mm.rename_hover").as_ref());
+                    if resp.double_clicked() {
+                        actions.push(ResultAction::BeginRename(gid));
+                    }
+                    // グループの種類（距離 / 角度）を名前の隣に小さく示す。
+                    let kind_label = match g.kind() {
+                        ToolKind::Angle => t!("mm.tool.angle"),
+                        _ => t!("mm.tool.distance"),
+                    };
+                    ui.label(egui::RichText::new(kind_label.as_ref()).small().weak());
+                    // グループの並びを上下に動かす。
+                    if ui
+                        .add_enabled(gi > 0, egui::Button::new("▲").small())
+                        .on_hover_text(t!("mm.move_group_up_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(ResultAction::MoveGroup { gid, delta: -1 });
+                    }
+                    if ui
+                        .add_enabled(
+                            gi + 1 < self.data.groups.len(),
+                            egui::Button::new("▼").small(),
+                        )
+                        .on_hover_text(t!("mm.move_group_down_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(ResultAction::MoveGroup { gid, delta: 1 });
+                    }
+                    // 右クリックメニュー: クリップボードへのコピー。
+                    resp.context_menu(|ui| {
+                        if ui.button(t!("mm.copy_stats").as_ref()).clicked() {
+                            ui.close();
+                            actions.push(ResultAction::CopyStats);
                         }
-                        if self.rename == Some(gid) {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.rename_text)
-                                    .desired_width(110.0),
-                            );
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                actions.push(ResultAction::Rename(
-                                    gid,
-                                    self.rename_text.trim().to_owned(),
-                                ));
-                            } else if resp.lost_focus() {
-                                // Enter 以外（Esc やクリック逸れ）は名前変更を取り消す。
-                                actions.push(ResultAction::Rename(gid, String::new()));
-                            }
-                        } else {
-                            let name = if g.name.is_empty() {
-                                t!("mm.unnamed").into_owned()
-                            } else {
-                                g.name.clone()
-                            };
-                            let resp = ui
-                                .add(egui::Label::new(name).sense(egui::Sense::click()))
-                                .on_hover_text(t!("mm.rename_hover").as_ref());
-                            if resp.double_clicked() {
-                                actions.push(ResultAction::BeginRename(gid));
-                            }
-                            // グループの種類（距離 / 角度）を名前の隣に小さく示す。
-                            let kind_label = match g.kind() {
-                                ToolKind::Angle => t!("mm.tool.angle"),
-                                _ => t!("mm.tool.distance"),
-                            };
-                            ui.label(egui::RichText::new(kind_label.as_ref()).small().weak());
-                            // グループの並びを上下に動かす。
-                            if ui
-                                .add_enabled(gi > 0, egui::Button::new("▲").small())
-                                .on_hover_text(t!("mm.move_group_up_hover").as_ref())
-                                .clicked()
-                            {
-                                actions.push(ResultAction::MoveGroup { gid, delta: -1 });
-                            }
-                            if ui
-                                .add_enabled(
-                                    gi + 1 < self.data.groups.len(),
-                                    egui::Button::new("▼").small(),
-                                )
-                                .on_hover_text(t!("mm.move_group_down_hover").as_ref())
-                                .clicked()
-                            {
-                                actions.push(ResultAction::MoveGroup { gid, delta: 1 });
-                            }
-                            // 右クリックメニュー: クリップボードへのコピー。
-                            resp.context_menu(|ui| {
-                                if ui.button(t!("mm.copy_stats").as_ref()).clicked() {
-                                    ui.close();
-                                    actions.push(ResultAction::CopyStats);
-                                }
-                                let has_data = !self.data.group_tools(gid).is_empty();
-                                if ui
-                                    .add_enabled(
-                                        has_data,
-                                        egui::Button::new(t!("mm.copy_data").as_ref()),
-                                    )
-                                    .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
-                                    .clicked()
-                                {
-                                    ui.close();
-                                    actions.push(ResultAction::CopyGroupData(gid));
-                                }
-                                if ui
-                                    .add_enabled(
-                                        has_data,
-                                        egui::Button::new(t!("mm.sort_x").as_ref()),
-                                    )
-                                    .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
-                                    .clicked()
-                                {
-                                    ui.close();
-                                    actions.push(ResultAction::SortGroup {
-                                        gid,
-                                        key: SortKey::X,
-                                    });
-                                }
-                                if ui
-                                    .add_enabled(
-                                        has_data,
-                                        egui::Button::new(t!("mm.sort_y").as_ref()),
-                                    )
-                                    .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
-                                    .clicked()
-                                {
-                                    ui.close();
-                                    actions.push(ResultAction::SortGroup {
-                                        gid,
-                                        key: SortKey::Y,
-                                    });
-                                }
-                                // 結合: 同種グループの名前を候補に出す。
-                                ui.menu_button(t!("mm.merge_group").as_ref(), |ui| {
-                                    let mut has_target = false;
-                                    for other in &self.data.groups {
-                                        if other.id == gid || other.kind() != g.kind() {
-                                            continue;
-                                        }
-                                        has_target = true;
-                                        let name = if other.name.is_empty() {
-                                            t!("mm.unnamed").into_owned()
-                                        } else {
-                                            other.name.clone()
-                                        };
-                                        if ui.button(name).clicked() {
-                                            ui.close();
-                                            actions.push(ResultAction::MergeGroup {
-                                                src: gid,
-                                                dst: other.id,
-                                            });
-                                        }
-                                    }
-                                    if !has_target {
-                                        ui.weak(t!("mm.merge_no_target").as_ref());
-                                    }
-                                });
-                            });
-                        }
-                        // グループごとの一括削除。
+                        let has_data = !self.data.group_tools(gid).is_empty();
                         if ui
-                            .small_button("×")
-                            .on_hover_text(t!("mm.delete_group_hover").as_ref())
+                            .add_enabled(has_data, egui::Button::new(t!("mm.copy_data").as_ref()))
+                            .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
                             .clicked()
                         {
-                            actions.push(ResultAction::DeleteGroup(gid));
+                            ui.close();
+                            actions.push(ResultAction::CopyGroupData(gid));
                         }
-                        if let Some(stat) = group_stat(&computed, gid, scale, digits) {
-                            ui.label(egui::RichText::new(stat).weak());
+                        if ui
+                            .add_enabled(has_data, egui::Button::new(t!("mm.sort_x").as_ref()))
+                            .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
+                            .clicked()
+                        {
+                            ui.close();
+                            actions.push(ResultAction::SortGroup {
+                                gid,
+                                key: SortKey::X,
+                            });
                         }
-                    });
-
-                    // グループ内の測定結果（インデント + 自動採番）。番号は
-                    // グループごとに振り直さず、全体で通しに振る
-                    // （画像ラベルと同じ computed.numbers を使う）。
-                    let ids = self.data.group_tools(gid);
-                    for (n, tid) in ids.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(24.0);
-                            let num = computed.number(*tid).unwrap_or(0);
-                            match computed.by_id(*tid) {
-                                Some(t) => {
-                                    // 角度はスケール換算せず表示桁数 + °。
-                                    let value = match t.kind {
-                                        ToolKind::Angle => t
-                                            .angle_deg
-                                            .map(|d| format_angle(d, digits))
-                                            .unwrap_or_default(),
-                                        _ => t
-                                            .length_px
-                                            .map(|l| format_measurement(l, scale, digits))
-                                            .unwrap_or_default(),
-                                    };
-                                    ui.label(format!("#{num}  {value}"));
+                        if ui
+                            .add_enabled(has_data, egui::Button::new(t!("mm.sort_y").as_ref()))
+                            .on_disabled_hover_text(t!("mm.no_data_hover").as_ref())
+                            .clicked()
+                        {
+                            ui.close();
+                            actions.push(ResultAction::SortGroup {
+                                gid,
+                                key: SortKey::Y,
+                            });
+                        }
+                        // 結合: 同種グループの名前を候補に出す。
+                        ui.menu_button(t!("mm.merge_group").as_ref(), |ui| {
+                            let mut has_target = false;
+                            for other in &self.data.groups {
+                                if other.id == gid || other.kind() != g.kind() {
+                                    continue;
                                 }
-                                None => {
-                                    ui.label(format!("#{num}"));
+                                has_target = true;
+                                let name = if other.name.is_empty() {
+                                    t!("mm.unnamed").into_owned()
+                                } else {
+                                    other.name.clone()
+                                };
+                                if ui.button(name).clicked() {
+                                    ui.close();
+                                    actions.push(ResultAction::MergeGroup {
+                                        src: gid,
+                                        dst: other.id,
+                                    });
                                 }
                             }
-                            if ui
-                                .small_button("×")
-                                .on_hover_text(t!("mm.delete_tool_hover").as_ref())
-                                .clicked()
-                            {
-                                actions.push(ResultAction::DeleteTool(*tid));
-                            }
-                            if ui
-                                .add_enabled(n > 0, egui::Button::new("▲").small())
-                                .on_hover_text(t!("mm.move_up_hover").as_ref())
-                                .clicked()
-                            {
-                                actions.push(ResultAction::MoveTool {
-                                    gid,
-                                    id: *tid,
-                                    delta: -1,
-                                });
-                            }
-                            if ui
-                                .add_enabled(n + 1 < ids.len(), egui::Button::new("▼").small())
-                                .on_hover_text(t!("mm.move_down_hover").as_ref())
-                                .clicked()
-                            {
-                                actions.push(ResultAction::MoveTool {
-                                    gid,
-                                    id: *tid,
-                                    delta: 1,
-                                });
+                            if !has_target {
+                                ui.weak(t!("mm.merge_no_target").as_ref());
                             }
                         });
-                    }
+                    });
+                }
+                // グループごとの一括削除。
+                if ui
+                    .small_button("×")
+                    .on_hover_text(t!("mm.delete_group_hover").as_ref())
+                    .clicked()
+                {
+                    actions.push(ResultAction::DeleteGroup(gid));
+                }
+                if let Some(stat) = group_stat(&computed, gid, scale, digits) {
+                    ui.label(egui::RichText::new(stat).weak());
                 }
             });
+
+            // グループ内の測定結果（インデント + 自動採番）。番号は
+            // グループごとに振り直さず、全体で通しに振る
+            // （画像ラベルと同じ computed.numbers を使う）。
+            let ids = self.data.group_tools(gid);
+            for (n, tid) in ids.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    let num = computed.number(*tid).unwrap_or(0);
+                    match computed.by_id(*tid) {
+                        Some(t) => {
+                            // 角度はスケール換算せず表示桁数 + °。
+                            let value = match t.kind {
+                                ToolKind::Angle => t
+                                    .angle_deg
+                                    .map(|d| format_angle(d, digits))
+                                    .unwrap_or_default(),
+                                _ => t
+                                    .length_px
+                                    .map(|l| format_measurement(l, scale, digits))
+                                    .unwrap_or_default(),
+                            };
+                            ui.label(format!("#{num}  {value}"));
+                        }
+                        None => {
+                            ui.label(format!("#{num}"));
+                        }
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(t!("mm.delete_tool_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(ResultAction::DeleteTool(*tid));
+                    }
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new("▲").small())
+                        .on_hover_text(t!("mm.move_up_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(ResultAction::MoveTool {
+                            gid,
+                            id: *tid,
+                            delta: -1,
+                        });
+                    }
+                    if ui
+                        .add_enabled(n + 1 < ids.len(), egui::Button::new("▼").small())
+                        .on_hover_text(t!("mm.move_down_hover").as_ref())
+                        .clicked()
+                    {
+                        actions.push(ResultAction::MoveTool {
+                            gid,
+                            id: *tid,
+                            delta: 1,
+                        });
+                    }
+                });
+            }
+        }
 
         for action in actions {
             match action {
                 ResultAction::SelectNewGroup => {
                     self.data.active_group = None;
                     self.apply_change(doc);
+                }
+                ResultAction::NewGroupAndRename => {
+                    // 選択中のツールが角度なら角度グループ、それ以外は測長グループ。
+                    let kind = match self.tool {
+                        Some(ToolButton::Angle) => ToolKind::Angle,
+                        _ => ToolKind::Distance,
+                    };
+                    self.begin_change();
+                    let gid = self.data.create_group(kind);
+                    self.apply_change(doc);
+                    self.rename = Some(gid);
+                    self.rename_text = self
+                        .data
+                        .groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
                 }
                 ResultAction::SelectGroup(gid) => {
                     self.data.active_group = Some(gid);

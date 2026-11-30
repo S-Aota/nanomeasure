@@ -459,6 +459,12 @@ impl MeasureData {
         id
     }
 
+    /// 空のグループを末尾に作り、結果リストの選択をそのグループへ移す。
+    /// 結果リストの "new group" をダブルクリックして、先に名前を決めるときに使う。
+    pub fn create_group(&mut self, kind: ToolKind) -> u64 {
+        self.push_group(kind, true)
+    }
+
     /// 複製した測長の入れ先グループ。「そのまま」なら複製元のグループ、
     /// 「グループを追加」なら測長ごとに新しいグループ（結果リストの
     /// アクティブグループのラジオ選択は変えない）。
@@ -1066,6 +1072,25 @@ mod tests {
         // グループを選んであれば、そのグループへ入れたまま選択も変えない。
         data.active_group = Some(g2);
         assert_eq!(data.group_for_new_measurement(ToolKind::Distance), g2);
+        assert_eq!(data.active_group, Some(g2));
+    }
+
+    /// "new group" のダブルクリック相当: 空のグループを作って選択する。
+    #[test]
+    fn create_group_adds_and_selects_a_new_group() {
+        let mut data = MeasureData::default();
+        let g1 = data.create_group(ToolKind::Distance);
+        assert_eq!(data.groups.len(), 1);
+        assert_eq!(data.groups[0].name, "group 1");
+        assert_eq!(data.groups[0].kind(), ToolKind::Distance);
+        assert_eq!(data.active_group, Some(g1), "作成したグループを選ぶ");
+        assert!(data.group_tools(g1).is_empty(), "空のグループ");
+
+        let g2 = data.create_group(ToolKind::Angle);
+        assert_ne!(g1, g2);
+        assert_eq!(data.groups.len(), 2);
+        assert_eq!(data.groups[1].name, "group 2");
+        assert_eq!(data.groups[1].kind(), ToolKind::Angle);
         assert_eq!(data.active_group, Some(g2));
     }
 

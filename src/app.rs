@@ -632,189 +632,196 @@ impl TemApp {
             .default_size(300.0)
             .min_size(220.0)
             .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    // 未反映の変更があるときだけ、ボタンを目立つ色にする。
-                    let button = if dirty {
-                        egui::Button::new(
-                            egui::RichText::new(t!("menu.recompute"))
-                                .strong()
-                                .color(egui::Color32::BLACK),
-                        )
-                        .fill(egui::Color32::from_rgb(235, 165, 60))
-                    } else {
-                        egui::Button::new(t!("menu.recompute").as_ref())
-                    };
-                    let hint = if dirty {
-                        t!("panel.dirty_hint")
-                    } else {
-                        t!("panel.up_to_date")
-                    };
-                    if ui.add(button).on_hover_text(hint.as_ref()).clicked() {
-                        actions.push(Action::Recompute);
-                    }
-                    ui.label(t!("panel.processes").as_ref());
-                    if dirty {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(235, 165, 60),
-                            t!("panel.not_applied").as_ref(),
-                        );
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            has_selection,
-                            egui::Button::new(t!("menu.copy").as_ref()).small(),
-                        )
-                        .on_hover_text(t!("panel.copy_hover").as_ref())
-                        .clicked()
-                    {
-                        actions.push(Action::CopyCommands);
-                    }
-                    if ui
-                        .add_enabled(
-                            can_paste,
-                            egui::Button::new(t!("menu.paste").as_ref()).small(),
-                        )
-                        .on_hover_text(t!("panel.paste_hover").as_ref())
-                        .clicked()
-                    {
-                        actions.push(Action::PasteCommands);
-                    }
-                    if ui
-                        .add_enabled(
-                            has_selection,
-                            egui::Button::new(t!("panel.clear_selection").as_ref()).small(),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::ClearSelection);
-                    }
-                });
-                ui.separator();
-
-                let doc = &mut self.docs[self.active];
-                if doc.commands.is_empty() {
-                    ui.add_space(8.0);
-                    ui.weak(t!("panel.no_commands").as_ref());
-                    return;
-                }
-
-                let selection_fill = ui.visuals().selection.bg_fill;
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut global = 0;
-                    for cat in CommandCategory::ALL {
-                        let count = doc.commands.list(cat).len();
+                // パネル全体を 1 つのスクロール領域にまとめる。ウィンドウが
+                // 低くてもヘッダーやコマンド履歴が見切れない。
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         ui.add_space(4.0);
-                        // カテゴリの見出し。処理はこの並び（入力 → 前処理 →
-                        // 解析 → 出力）で実行される。
-                        let header = if count > 0 {
-                            egui::RichText::new(cat.label()).strong()
-                        } else {
-                            egui::RichText::new(cat.label()).weak()
-                        };
-                        ui.label(header);
-
-                        for local in 0..count {
-                            let i = global + local;
-                            let selected = doc.is_selected(i);
-                            // 行の背景は中身の高さが決まってから塗るので、場所だけ先に確保する。
-                            let backdrop = ui.painter().add(egui::Shape::Noop);
-
-                            let row = ui.scope(|ui| {
-                                // 右の操作ボタンを先に確保し、余った幅にラベルを詰める。
-                                egui::Sides::new().shrink_left().show(
-                                    ui,
-                                    |ui| {
-                                        let item = doc.commands.get_mut(i).expect("行は範囲内");
-                                        let toggled = ui
-                                            .checkbox(&mut item.enabled, "")
-                                            .on_hover_text(t!("panel.disable_hover").as_ref())
-                                            .changed();
-
-                                        let label = item.command.label(self.settings.length_digits);
-                                        let text = if item.enabled {
-                                            egui::RichText::new(label)
-                                        } else {
-                                            egui::RichText::new(label).weak().strikethrough()
-                                        };
-                                        let resp = ui
-                                            .add(
-                                                egui::Label::new(text)
-                                                    .truncate()
-                                                    .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(t!("panel.row_hover").as_ref());
-                                        (toggled, resp)
-                                    },
-                                    |ui| {
-                                        let mut moved = None;
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text(t!("panel.delete").as_ref())
-                                            .clicked()
-                                        {
-                                            moved = Some(Action::DeleteCommand(i));
-                                        }
-                                        if ui
-                                            .small_button("▼")
-                                            .on_hover_text(t!("panel.move_down").as_ref())
-                                            .clicked()
-                                        {
-                                            moved = Some(Action::MoveCommand(i, 1));
-                                        }
-                                        if ui
-                                            .small_button("▲")
-                                            .on_hover_text(t!("panel.move_up").as_ref())
-                                            .clicked()
-                                        {
-                                            moved = Some(Action::MoveCommand(i, -1));
-                                        }
-                                        moved
-                                    },
+                        ui.horizontal(|ui| {
+                            // 未反映の変更があるときだけ、ボタンを目立つ色にする。
+                            let button = if dirty {
+                                egui::Button::new(
+                                    egui::RichText::new(t!("menu.recompute"))
+                                        .strong()
+                                        .color(egui::Color32::BLACK),
                                 )
-                            });
-                            let ((toggled, resp), moved) = row.inner;
-
-                            if selected {
-                                ui.painter().set(
-                                    backdrop,
-                                    egui::Shape::rect_filled(
-                                        row.response.rect.expand2(egui::vec2(2.0, 1.0)),
-                                        3.0,
-                                        selection_fill,
-                                    ),
+                                .fill(egui::Color32::from_rgb(235, 165, 60))
+                            } else {
+                                egui::Button::new(t!("menu.recompute").as_ref())
+                            };
+                            let hint = if dirty {
+                                t!("panel.dirty_hint")
+                            } else {
+                                t!("panel.up_to_date")
+                            };
+                            if ui.add(button).on_hover_text(hint.as_ref()).clicked() {
+                                actions.push(Action::Recompute);
+                            }
+                            ui.label(t!("panel.processes").as_ref());
+                            if dirty {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(235, 165, 60),
+                                    t!("panel.not_applied").as_ref(),
                                 );
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    has_selection,
+                                    egui::Button::new(t!("menu.copy").as_ref()).small(),
+                                )
+                                .on_hover_text(t!("panel.copy_hover").as_ref())
+                                .clicked()
+                            {
+                                actions.push(Action::CopyCommands);
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_paste,
+                                    egui::Button::new(t!("menu.paste").as_ref()).small(),
+                                )
+                                .on_hover_text(t!("panel.paste_hover").as_ref())
+                                .clicked()
+                            {
+                                actions.push(Action::PasteCommands);
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_selection,
+                                    egui::Button::new(t!("panel.clear_selection").as_ref()).small(),
+                                )
+                                .clicked()
+                            {
+                                actions.push(Action::ClearSelection);
+                            }
+                        });
+                        ui.separator();
 
-                            if resp.double_clicked() {
-                                actions.push(Action::EditCommand(i));
-                            } else if resp.clicked() {
-                                let mods = resp.ctx.input(|input| input.modifiers);
-                                let mode = if mods.shift {
-                                    SelectMode::Range
-                                } else if mods.command || mods.ctrl {
-                                    SelectMode::Toggle
-                                } else {
-                                    SelectMode::Only
-                                };
-                                actions.push(Action::SelectCommand(i, mode));
-                            }
-                            if toggled {
-                                actions.push(Action::ToggleCommand(i));
-                            }
-                            actions.extend(moved);
+                        let doc = &mut self.docs[self.active];
+                        if doc.commands.is_empty() {
+                            ui.add_space(8.0);
+                            ui.weak(t!("panel.no_commands").as_ref());
+                            return;
                         }
-                        global += count;
-                    }
 
-                    // リストの下の余白をクリックしたら選択を外す。
-                    let rest = ui.available_size();
-                    if rest.y > 0.0 && ui.allocate_response(rest, egui::Sense::click()).clicked() {
-                        actions.push(Action::ClearSelection);
-                    }
-                });
+                        let selection_fill = ui.visuals().selection.bg_fill;
+                        let mut global = 0;
+                        for cat in CommandCategory::ALL {
+                            let count = doc.commands.list(cat).len();
+                            ui.add_space(4.0);
+                            // カテゴリの見出し。処理はこの並び（入力 → 前処理 →
+                            // 解析 → 出力）で実行される。
+                            let header = if count > 0 {
+                                egui::RichText::new(cat.label()).strong()
+                            } else {
+                                egui::RichText::new(cat.label()).weak()
+                            };
+                            ui.label(header);
+
+                            for local in 0..count {
+                                let i = global + local;
+                                let selected = doc.is_selected(i);
+                                // 行の背景は中身の高さが決まってから塗るので、場所だけ先に確保する。
+                                let backdrop = ui.painter().add(egui::Shape::Noop);
+
+                                let row = ui.scope(|ui| {
+                                    // 右の操作ボタンを先に確保し、余った幅にラベルを詰める。
+                                    egui::Sides::new().shrink_left().show(
+                                        ui,
+                                        |ui| {
+                                            let item = doc.commands.get_mut(i).expect("行は範囲内");
+                                            let toggled = ui
+                                                .checkbox(&mut item.enabled, "")
+                                                .on_hover_text(t!("panel.disable_hover").as_ref())
+                                                .changed();
+
+                                            let label =
+                                                item.command.label(self.settings.length_digits);
+                                            let text = if item.enabled {
+                                                egui::RichText::new(label)
+                                            } else {
+                                                egui::RichText::new(label).weak().strikethrough()
+                                            };
+                                            let resp = ui
+                                                .add(
+                                                    egui::Label::new(text)
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(t!("panel.row_hover").as_ref());
+                                            (toggled, resp)
+                                        },
+                                        |ui| {
+                                            let mut moved = None;
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text(t!("panel.delete").as_ref())
+                                                .clicked()
+                                            {
+                                                moved = Some(Action::DeleteCommand(i));
+                                            }
+                                            if ui
+                                                .small_button("▼")
+                                                .on_hover_text(t!("panel.move_down").as_ref())
+                                                .clicked()
+                                            {
+                                                moved = Some(Action::MoveCommand(i, 1));
+                                            }
+                                            if ui
+                                                .small_button("▲")
+                                                .on_hover_text(t!("panel.move_up").as_ref())
+                                                .clicked()
+                                            {
+                                                moved = Some(Action::MoveCommand(i, -1));
+                                            }
+                                            moved
+                                        },
+                                    )
+                                });
+                                let ((toggled, resp), moved) = row.inner;
+
+                                if selected {
+                                    ui.painter().set(
+                                        backdrop,
+                                        egui::Shape::rect_filled(
+                                            row.response.rect.expand2(egui::vec2(2.0, 1.0)),
+                                            3.0,
+                                            selection_fill,
+                                        ),
+                                    );
+                                }
+
+                                if resp.double_clicked() {
+                                    actions.push(Action::EditCommand(i));
+                                } else if resp.clicked() {
+                                    let mods = resp.ctx.input(|input| input.modifiers);
+                                    let mode = if mods.shift {
+                                        SelectMode::Range
+                                    } else if mods.command || mods.ctrl {
+                                        SelectMode::Toggle
+                                    } else {
+                                        SelectMode::Only
+                                    };
+                                    actions.push(Action::SelectCommand(i, mode));
+                                }
+                                if toggled {
+                                    actions.push(Action::ToggleCommand(i));
+                                }
+                                actions.extend(moved);
+                            }
+                            global += count;
+                        }
+
+                        // リストの下の余白をクリックしたら選択を外す。
+                        let rest = ui.available_size();
+                        if rest.y > 0.0
+                            && ui.allocate_response(rest, egui::Sense::click()).clicked()
+                        {
+                            actions.push(Action::ClearSelection);
+                        }
+                    });
             });
     }
 
@@ -2000,6 +2007,7 @@ mod i18n_tests {
                 "mm.tool.angle",
                 "mm.hint_angle",
                 "mm.shift_angle_hint",
+                "mm.new_group_hover",
                 "mm.merge_group",
                 "mm.fit_off",
                 "mm.csv_stats_header",
