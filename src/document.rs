@@ -553,7 +553,9 @@ fn set_membership(set: &mut BTreeSet<usize>, index: usize, member: bool) {
 mod tests {
     use super::*;
     use crate::command::Command;
+    use crate::frame::LengthUnit;
     use crate::measure::MeasureData;
+    use crate::stitch::{StitchData, StitchImage};
 
     fn doc_with(n: usize) -> Document {
         let mut doc = Document::new("t");
@@ -730,6 +732,42 @@ mod tests {
         doc.commands.get_mut(0).expect("行は範囲内").enabled = false;
         doc.invalidate_from(0);
         assert!(doc.is_modified());
+    }
+
+    /// 画像連結コマンドが入力画像を 1 枚にまとめ、基準画像のスケールを
+    /// 引き継ぐこと（testdata の TIFF を実際に読む）。
+    #[test]
+    fn stitch_command_composes_pipeline_result() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        let mut doc = Document::new("t");
+        doc.push_command(Command::InsertImage {
+            path: dir.join("nanoparticles_16bit.tif"),
+        });
+        doc.push_command(Command::SetScale {
+            pixels: 1.0,
+            length: 0.093517,
+            unit: LengthUnit::Nanometer,
+        });
+        doc.push_command(Command::Stitch {
+            data: StitchData {
+                images: vec![StitchImage {
+                    path: dir.join("lattice_fringes_16bit.tif"),
+                    offset: [960, 0],
+                    nm_per_px: Some(0.027027),
+                }],
+                ..StitchData::default()
+            },
+        });
+        let mut cache = SourceCache::new();
+        doc.recompute(&mut cache);
+        assert!(doc.error.is_none(), "{:?}", doc.error);
+        let frame = doc.result().expect("結果画像がある");
+        // 追加画像は 0.027027 / 0.093517 = 0.289 倍 → 512 × 0.289 = 148 px。
+        // 基準 1024 px の右端 960 から 148 px なので、出力は 1108 × 1024。
+        assert_eq!(frame.image.width, 1108);
+        assert_eq!(frame.image.height, 1024);
+        let scale = frame.scale.expect("基準画像のスケールを引き継ぐ");
+        assert!((scale.nm_per_px - 0.093517).abs() < 1e-9);
     }
 
     /// 保存でファイルと内容が確定し、以後の変更だけが未保存になること。

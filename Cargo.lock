@@ -2470,6 +2470,7 @@ dependencies = [
  "rfd",
  "ron",
  "rust-i18n",
+ "rustfft",
  "serde",
  "serde_json",
  "tiff",

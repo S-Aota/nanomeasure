@@ -7,8 +7,8 @@ use egui::Ui;
 use rust_i18n::t;
 
 use crate::command::{
-    Command, CommandCategory, CommandItem, Filter, FilterKind, HistoryFile, ResultFormat,
-    load_image,
+    Command, CommandCategory, CommandItem, Filter, FilterKind, HistoryFile, IMAGE_EXTENSIONS,
+    ResultFormat, load_image,
 };
 use crate::dialogs::{
     ExportDialog, ExportResultDialog, FilterDialog, LevelsDialog, RotateDialog, ScaleDialog,
@@ -18,9 +18,8 @@ use crate::document::{Document, SourceCache, prune_source_cache};
 use crate::measure_mode::MeasureMode;
 use crate::metadata;
 use crate::settings::{AnnotationStyle, Settings, format_length};
+use crate::stitch_mode::StitchMode;
 use crate::view::ViewInfo;
-
-const IMAGE_EXTENSIONS: &[&str] = &["tif", "tiff", "png", "jpg", "jpeg", "bmp"];
 
 /// UI の描画中に集めて、描画後にまとめて処理する要求。
 /// （描画中は `self` の一部を借りているため、その場では実行できない）
@@ -32,6 +31,7 @@ enum Action {
     NewLevels,
     NewFilter(Filter),
     NewMeasure,
+    NewStitch,
     NewExport,
     NewExportResult,
     EditCommand(usize),
@@ -115,6 +115,7 @@ pub struct TemApp {
     export_dialog: ExportDialog,
     export_result_dialog: ExportResultDialog,
     measure_mode: MeasureMode,
+    stitch_mode: StitchMode,
     /// アプリ全体の設定（表示桁数など）。eframe の persistence で保存される。
     settings: Settings,
     settings_dialog: SettingsDialog,
@@ -163,6 +164,7 @@ impl TemApp {
             export_dialog: ExportDialog::default(),
             export_result_dialog: ExportResultDialog::default(),
             measure_mode: MeasureMode::default(),
+            stitch_mode: StitchMode::default(),
             settings,
             settings_dialog: SettingsDialog::default(),
             help_open: false,
@@ -318,6 +320,16 @@ impl TemApp {
                             .clicked()
                         {
                             actions.push(Action::NewScale);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.has_image(),
+                                egui::Button::new(t!("menu.stitch").as_ref()),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::NewStitch);
                             ui.close();
                         }
                     });
@@ -546,6 +558,7 @@ impl TemApp {
             let error = self.docs[self.active]
                 .error
                 .clone()
+                .or_else(|| self.stitch_mode.error().map(|s| s.to_owned()))
                 .or_else(|| self.error.clone());
             let message = match error {
                 Some(err) => egui::RichText::new(err).color(egui::Color32::from_rgb(255, 120, 120)),
@@ -565,6 +578,11 @@ impl TemApp {
 
     fn ui_status_fields(&mut self, ui: &mut Ui) {
         let digits = self.settings.length_digits;
+        if self.stitch_mode.open {
+            ui.add(egui::Label::new(self.stitch_mode.status_line(digits)).truncate());
+            ui.separator();
+            return;
+        }
         let doc = &self.docs[self.active];
         if let Some(frame) = doc.result() {
             let img = &frame.image;
@@ -624,6 +642,14 @@ impl TemApp {
                 &mut self.docs[self.active],
                 self.settings.length_digits,
             );
+            return;
+        }
+        // 画像連結モード中は右パネルを連結 UI に置き換える。
+        if self.stitch_mode.open {
+            let active = self.active;
+            let digits = self.settings.length_digits;
+            self.stitch_mode
+                .show_panel(ui, &mut self.docs[active], &mut self.cache, digits);
             return;
         }
         let has_selection = self.doc().has_selection();
@@ -839,6 +865,13 @@ impl TemApp {
                 ui.separator();
                 ui.label(t!("help.filters").as_ref());
                 ui.separator();
+                ui.label(t!("help.stitch_intro").as_ref());
+                ui.label(t!("help.stitch_drag").as_ref());
+                ui.label(t!("help.stitch_scale").as_ref());
+                ui.label(t!("help.stitch_blend").as_ref());
+                ui.label(t!("help.stitch_snap").as_ref());
+                ui.label(t!("help.stitch_limit").as_ref());
+                ui.separator();
                 ui.label(t!("help.measure_intro").as_ref());
                 ui.label(t!("help.measure_create").as_ref());
                 ui.label(t!("help.measure_undo").as_ref());
@@ -950,18 +983,22 @@ impl TemApp {
             }
             Action::OpenPath(path) => self.open_path(path),
             Action::NewScale => {
+                self.close_dialogs();
                 let index = self.active;
                 self.scale_dialog.open_new(&mut self.docs[index]);
             }
             Action::NewRotate => {
+                self.close_dialogs();
                 let index = self.active;
                 self.rotate_dialog.open_new(&mut self.docs[index]);
             }
             Action::NewLevels => {
+                self.close_dialogs();
                 let index = self.active;
                 self.levels_dialog.open_new(&mut self.docs[index]);
             }
             Action::NewFilter(filter) => {
+                self.close_dialogs();
                 let index = self.active;
                 self.filter_dialog.open_new(&mut self.docs[index], filter);
             }
@@ -969,6 +1006,16 @@ impl TemApp {
                 let index = self.active;
                 self.close_dialogs();
                 self.measure_mode.open_new(&mut self.docs[index], index);
+            }
+            Action::NewStitch => {
+                let index = self.active;
+                self.close_dialogs();
+                if let Err(e) =
+                    self.stitch_mode
+                        .open_new(&mut self.docs[index], index, &mut self.cache)
+                {
+                    self.error = Some(e);
+                }
             }
             Action::NewExport => {
                 let index = self.active;
@@ -1003,6 +1050,10 @@ impl TemApp {
             Action::CopyCommands => self.copy_commands(),
             Action::PasteCommands => self.paste_commands(),
             Action::ExportOutputs => {
+                // 連結モード中は未確定の作業コピーを先に確定してから出力する。
+                if self.stitch_mode.open {
+                    self.close_dialogs();
+                }
                 // 表示は常に最新に保たれているので、ここではファイル出力だけを
                 // 行う。万一未反映の変更が残っていれば、出力前に計算しておく。
                 let active = self.active;
@@ -1013,6 +1064,11 @@ impl TemApp {
                 ctx.request_repaint();
             }
             Action::ReloadSources => {
+                // 連結モード中は作業コピーを確定してから読み直す（セッションが
+                // 古い入力フレームを持ち続けないようにする）。
+                if self.stitch_mode.open {
+                    self.close_dialogs();
+                }
                 // 元ファイルを読み直したいときだけキャッシュを捨てる。
                 self.cache.clear();
                 let active = self.active;
@@ -1022,10 +1078,16 @@ impl TemApp {
                 ctx.request_repaint();
             }
             Action::Save => {
+                if self.stitch_mode.open {
+                    self.close_dialogs();
+                }
                 let index = self.active;
                 self.save_doc(index, SaveKind::Save);
             }
             Action::SaveAs => {
+                if self.stitch_mode.open {
+                    self.close_dialogs();
+                }
                 let index = self.active;
                 self.save_doc(index, SaveKind::SaveAs);
             }
@@ -1035,15 +1097,23 @@ impl TemApp {
                 self.settings.clear_recent();
                 self.status = t!("status.recent_cleared").into_owned();
             }
-            Action::ExportImage => self.export_image(),
+            Action::ExportImage => {
+                if self.stitch_mode.open {
+                    self.close_dialogs();
+                }
+                self.export_image();
+            }
             Action::SwitchTab(i) => {
                 // ダイアログ・測長モードは開いたタブのコマンド添字を持つので、
                 // 切り替える前に（元のタブで）閉じる。測長モードの変更は
                 // ライブ反映済みなので、ここで破棄せずそのまま残す。
                 let measure_was_open = self.measure_mode.open;
+                let stitch_was_open = self.stitch_mode.open;
                 if self.dialog_open() {
                     self.close_dialogs();
-                    self.status = if measure_was_open {
+                    self.status = if stitch_was_open {
+                        t!("status.stitch_mode_ended").into_owned()
+                    } else if measure_was_open {
                         t!("status.measure_mode_ended").into_owned()
                     } else {
                         t!("status.tab_switched_discard").into_owned()
@@ -1076,6 +1146,16 @@ impl TemApp {
                 self.docs[tab].recompute(&mut self.cache);
             }
         }
+        // 画像連結モードも、閉じる前に作業コピーをコマンドへ確定する。
+        if self.stitch_mode.open {
+            let tab = self.stitch_mode.tab;
+            if tab < self.docs.len() {
+                self.stitch_mode.commit(&mut self.docs[tab]);
+                self.docs[tab].recompute(&mut self.cache);
+            } else {
+                self.stitch_mode.abort();
+            }
+        }
         if was_open {
             self.docs[self.active].recompute(&mut self.cache);
         }
@@ -1096,6 +1176,7 @@ impl TemApp {
             || self.export_dialog.open
             || self.export_result_dialog.open
             || self.measure_mode.open
+            || self.stitch_mode.open
     }
 
     fn copy_commands(&mut self) {
@@ -1142,6 +1223,12 @@ impl TemApp {
             Command::Measure { .. } => {
                 let tab = self.active;
                 self.measure_mode.open_edit(doc, tab, index)
+            }
+            Command::Stitch { .. } => {
+                let tab = self.active;
+                if let Err(e) = self.stitch_mode.open_edit(doc, tab, index, &mut self.cache) {
+                    self.error = Some(e);
+                }
             }
             Command::ExportImage { .. } => self.export_dialog.open_edit(doc, index),
             Command::ExportResult { .. } => self.export_result_dialog.open_edit(doc, index),
@@ -1638,8 +1725,26 @@ impl TemApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        for path in dropped {
-            actions.push(Action::OpenPath(path));
+        if self.stitch_mode.open {
+            // 連結モード中のドロップは追加画像として扱う。.nmjson は開かない。
+            let mut images = Vec::new();
+            for path in dropped {
+                if is_history_file(&path) {
+                    self.error = Some(t!("status.stitch_drop_history").into_owned());
+                } else {
+                    images.push(path);
+                }
+            }
+            if !images.is_empty() {
+                let added = self.stitch_mode.add_paths(images, &mut self.cache);
+                if added > 0 {
+                    self.status = t!("status.stitch_added", count = added).into_owned();
+                }
+            }
+        } else {
+            for path in dropped {
+                actions.push(Action::OpenPath(path));
+            }
         }
 
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -1649,10 +1754,15 @@ impl TemApp {
                 egui::Id::new("drop_overlay"),
             ));
             painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
+            let hint = if self.stitch_mode.open {
+                t!("view.drop_hint_stitch")
+            } else {
+                t!("status.drop_here")
+            };
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                t!("status.drop_here").as_ref(),
+                hint.as_ref(),
                 egui::FontId::proportional(24.0),
                 egui::Color32::WHITE,
             );
@@ -1677,9 +1787,11 @@ impl eframe::App for TemApp {
 
         // 未保存の変更があるままウィンドウを閉じようとしたら、いったん止めて
         // 保存するか確認する（確認が済むと `quit_confirmed` でそのまま閉じる）。
+        // 画像連結モードは作業コピーをセッション側に持つため、ドキュメントが
+        // 未変更でも閉じる前に確定・確認が必要になる。
         if !self.quit_confirmed
             && ctx.input(|i| i.viewport().close_requested())
-            && self.docs.iter().any(|d| d.is_modified())
+            && (self.stitch_mode.open || self.docs.iter().any(|d| d.is_modified()))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.begin_close(&ctx, CloseTarget::Quit);
@@ -1691,6 +1803,11 @@ impl eframe::App for TemApp {
         if self.measure_mode.open && self.measure_mode.tab != self.active {
             self.close_dialogs();
             self.status = t!("status.measure_mode_ended").into_owned();
+        }
+        // 画像連結モードも同じ（通常はタブ切り替え自体を警告で止める）。
+        if self.stitch_mode.open && self.stitch_mode.tab != self.active {
+            self.close_dialogs();
+            self.status = t!("status.stitch_mode_ended").into_owned();
         }
 
         // コマンドの変更（並べ替え・有効無効・削除・貼り付け・パラメータ編集）は
@@ -1706,65 +1823,83 @@ impl eframe::App for TemApp {
             self.measure_mode
                 .handle_shortcuts(&ctx, &mut self.docs[self.measure_mode.tab]);
         }
+        // 画像連結モード中は Esc / 矢印キー / Delete を配置編集に使う。
+        if self.stitch_mode.open {
+            self.stitch_mode.handle_shortcuts(&ctx);
+        }
         self.ui_menu_bar(ui, &mut actions);
         self.ui_tab_bar(ui, &mut actions);
         self.ui_status_bar(ui);
         self.ui_command_panel(ui, &mut actions);
+        // 連結モードの OK・モード終了でコマンドが変わった場合に備え、
+        // 中央表示を描く前にもう一度計算しておく。
+        let doc = &mut self.docs[self.active];
+        if doc.is_dirty() {
+            doc.recompute(&mut self.cache);
+        }
 
         // 表示は読み込んだ画像の輝度のまま（自動コントラストはしない）。
         let index = self.active;
-        let range = self.docs[index].display_range();
-        let generation = self.docs[index].generation;
-        // 測長モード中は画像上の入力（左ドラッグの移動、右ドラッグのパン、
-        // ズーム）をすべて measure_mode 側で処理する。
-        let interactive = !self.measure_mode.open;
-        let skip = self.measure_editing(index);
-        let style = AnnotationStyle::for_screen(&self.settings, self.measure_mode.open);
-        self.last_hover = egui::CentralPanel::no_frame()
-            .show(ui, |ui| {
-                let doc = &mut self.docs[index];
-                let image = doc.image().cloned();
-                let mut info = doc
-                    .view
-                    .show(ui, image.as_ref(), generation, range, interactive);
+        if self.stitch_mode.open {
+            // 画像連結モード中は中央表示を配置エディタに置き換える。
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                self.stitch_mode.show_editor(ui);
+            });
+            self.last_hover = ViewInfo::default();
+        } else {
+            let range = self.docs[index].display_range();
+            let generation = self.docs[index].generation;
+            // 測長モード中は画像上の入力（左ドラッグの移動、右ドラッグのパン、
+            // ズーム）をすべて measure_mode 側で処理する。
+            let interactive = !self.measure_mode.open;
+            let skip = self.measure_editing(index);
+            let style = AnnotationStyle::for_screen(&self.settings, self.measure_mode.open);
+            self.last_hover = egui::CentralPanel::no_frame()
+                .show(ui, |ui| {
+                    let doc = &mut self.docs[index];
+                    let image = doc.image().cloned();
+                    let mut info =
+                        doc.view
+                            .show(ui, image.as_ref(), generation, range, interactive);
 
-                // 測長オーバーレイ: 後段の回転等で画像が変わっていない
-                // 測長コマンドだけを、そのコマンドの画像座標系で描く。
-                // 測長モードで編集中のコマンドは draw_session 側が描くので
-                // ここではスキップする（二重描画を防ぐ）。
-                // 計算結果は再計算時の段に保持されたものを使う（毎フレーム
-                // フィッティングし直さない）。
-                if let Some(img) = &image {
-                    let painter = ui.painter_at(info.vp);
-                    for m in doc.measure_overlays(img, skip) {
-                        crate::measure_mode::draw_computed(
+                    // 測長オーバーレイ: 後段の回転等で画像が変わっていない
+                    // 測長コマンドだけを、そのコマンドの画像座標系で描く。
+                    // 測長モードで編集中のコマンドは draw_session 側が描くので
+                    // ここではスキップする（二重描画を防ぐ）。
+                    // 計算結果は再計算時の段に保持されたものを使う（毎フレーム
+                    // フィッティングし直さない）。
+                    if let Some(img) = &image {
+                        let painter = ui.painter_at(info.vp);
+                        for m in doc.measure_overlays(img, skip) {
+                            crate::measure_mode::draw_computed(
+                                &painter,
+                                &info,
+                                &m.computed,
+                                m.scale,
+                                self.settings.length_digits,
+                                style,
+                            );
+                        }
+                    }
+
+                    // 測長モード中は編集セッションの描画とツール入力処理を重ねる。
+                    if self.measure_mode.open {
+                        let painter = ui.painter_at(info.vp);
+                        self.measure_mode.draw_session(
                             &painter,
                             &info,
-                            &m.computed,
-                            m.scale,
+                            doc,
                             self.settings.length_digits,
                             style,
                         );
+                        let hover = self.measure_mode.handle_overlay_input(ui, &info, doc);
+                        info.hover_px = hover.hover_px;
+                        info.hover_value = hover.hover_value;
                     }
-                }
-
-                // 測長モード中は編集セッションの描画とツール入力処理を重ねる。
-                if self.measure_mode.open {
-                    let painter = ui.painter_at(info.vp);
-                    self.measure_mode.draw_session(
-                        &painter,
-                        &info,
-                        doc,
-                        self.settings.length_digits,
-                        style,
-                    );
-                    let hover = self.measure_mode.handle_overlay_input(ui, &info, doc);
-                    info.hover_px = hover.hover_px;
-                    info.hover_value = hover.hover_value;
-                }
-                info
-            })
-            .inner;
+                    info
+                })
+                .inner;
+        }
 
         self.ui_help_windows(&ctx);
 
@@ -1783,6 +1918,13 @@ impl eframe::App for TemApp {
                 self.measure_mode
                     .show_confirm_modal(&ctx, &mut self.docs[tab]);
                 self.measure_mode.show_fit_popup(&ctx, &mut self.docs[tab]);
+            }
+        }
+        if self.stitch_mode.open {
+            let tab = self.stitch_mode.tab;
+            if tab < self.docs.len() {
+                self.stitch_mode
+                    .show_confirm_modal(&ctx, &mut self.docs[tab]);
             }
         }
         // 編集中にタブ切り替えを試みたときの警告。編集が終わっていれば
@@ -1984,6 +2126,31 @@ mod i18n_tests {
                 "help.fit_region_note",
                 "cmd.category.input",
                 "cmd.measure",
+                "cmd.stitch",
+                "menu.stitch",
+                "stitch.title",
+                "stitch.base",
+                "stitch.added",
+                "stitch.drop_here",
+                "stitch.browse",
+                "stitch.blend",
+                "stitch.snap",
+                "stitch.snap_mode",
+                "stitch.snap_kind_structure",
+                "stitch.snap_kind_periodic",
+                "stitch.snap_hint_structure",
+                "stitch.snap_hint_periodic",
+                "stitch.snap_structure_too_small",
+                "stitch.snap_overlap",
+                "stitch.output",
+                "stitch.output_limit",
+                "stitch.cancel_title",
+                "stitch.cancel_confirm",
+                "status.stitch_added",
+                "status.stitch_mode_ended",
+                "help.stitch_intro",
+                "help.stitch_limit",
+                "view.drop_hint_stitch",
                 "dlg.ok",
                 "dlg.browse",
                 "dlg.use_current_zoom",

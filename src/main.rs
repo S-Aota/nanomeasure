@@ -19,6 +19,9 @@ mod measure_fit;
 mod measure_mode;
 mod metadata;
 mod settings;
+mod stitch;
+mod stitch_mode;
+mod stitch_snap;
 mod view;
 
 fn main() -> eframe::Result<()> {

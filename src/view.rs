@@ -15,8 +15,8 @@ use rust_i18n::t;
 
 use crate::gray::Gray16;
 
-const MIN_ZOOM: f32 = 0.01;
-const MAX_ZOOM: f32 = 64.0;
+pub(crate) const MIN_ZOOM: f32 = 0.01;
+pub(crate) const MAX_ZOOM: f32 = 64.0;
 /// ズームが止まってからテクスチャを作り直すまでの待ち時間（秒）。
 const SETTLE_SECS: f32 = 0.15;
 
@@ -260,7 +260,7 @@ impl ImageView {
 }
 
 /// 表示倍率が 0.5〜1.0 倍に収まる最大の 2 の冪。GPU の最大テクスチャ辺も超えない。
-fn ideal_level(zoom: f32, width: u32, height: u32, max_side: u32) -> u32 {
+pub(crate) fn ideal_level(zoom: f32, width: u32, height: u32, max_side: u32) -> u32 {
     let mut min_level = 1;
     while width.div_ceil(min_level) > max_side || height.div_ceil(min_level) > max_side {
         min_level *= 2;

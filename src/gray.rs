@@ -40,6 +40,24 @@ impl Gray16 {
         }
     }
 
+    /// 指定したビット深度の黒画像。画像連結の合成結果の出力先など、
+    /// クレート内の別モジュールからも使う。
+    pub(crate) fn blank(width: u32, height: u32, depth: u8) -> Self {
+        Self::black_with_depth(width, height, depth)
+    }
+
+    /// 幅・高さ・深度・画素列から作る。長さが合わない場合は呼び出し側の
+    /// バグなので、デバッグビルドで検出する。
+    pub(crate) fn from_parts(width: u32, height: u32, depth: u8, data: Vec<u16>) -> Self {
+        debug_assert_eq!(data.len(), (width as usize) * (height as usize));
+        Self {
+            width,
+            height,
+            depth,
+            data,
+        }
+    }
+
     /// 画素値の最大値（8bit なら 255、16bit なら 65535）。
     pub fn max_value(&self) -> u16 {
         if self.depth == 8 {
@@ -339,9 +357,9 @@ impl Gray16 {
         }
     }
 
-    /// factor x factor のブロック平均で縮小する（表示用ミップの生成）。
-    #[cfg(test)]
-    pub fn downsample_box(&self, factor: u32) -> Self {
+    /// factor x factor のブロック平均で縮小する（表示用ミップ・画像連結の
+    /// プレビューの生成）。`factor <= 1` のときは複製を返す。
+    pub(crate) fn downsample_box(&self, factor: u32) -> Self {
         let (width, height, data) = self.reduce_map(factor, |v| v);
         Self {
             width,

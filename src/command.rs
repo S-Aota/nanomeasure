@@ -12,12 +12,16 @@ use rust_i18n::t;
 use crate::frame::{Frame, LengthUnit, Scale};
 use crate::gray::Gray16;
 use crate::measure::MeasureData;
+use crate::stitch::StitchData;
+
+/// 画像として開ける拡張子。挿入ダイアログと画像連結の追加で共有する。
+pub const IMAGE_EXTENSIONS: &[&str] = &["tif", "tiff", "png", "jpg", "jpeg", "bmp"];
 
 /// コマンドのカテゴリ。処理は `ALL` の並び（入力 → 前処理 → 解析 → 出力）
 /// の順に実行される。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommandCategory {
-    /// 画像を用意する（画像の挿入とスケール設定）。
+    /// 画像を用意する（画像の挿入、スケール設定、画像連結）。
     Input,
     /// 画像を整える（回転・レベル補正・フィルタなど）。
     Preprocess,
@@ -134,6 +138,9 @@ pub enum Command {
     /// 測長。画像は変えず、ツール・グループ・フィッティング設定を保持する。
     /// フィッティングと測定値は再計算のたびに（データか入力画像が変わったときだけ）計算し直す。
     Measure { data: MeasureData },
+    /// 画像連結。入力フレームを基準に、追加画像を実寸が揃うように拡大縮小して
+    /// 1 枚の画像へ合成する。追加画像のスケールは追加時に取得して保持する。
+    Stitch { data: StitchData },
     /// アノテーション付き画像の書き出し。画像は変えず、出力先テンプレートと
     /// アノテーション倍率を保持する。ファイル保存は「出力」(F5) のときに
     /// アプリ側で行う。
@@ -225,6 +232,12 @@ impl Command {
                 )
                 .into_owned()
             }
+            Self::Stitch { data } => t!(
+                "cmd.stitch",
+                count = data.images.len(),
+                blend = data.blend.label()
+            )
+            .into_owned(),
             Self::ExportImage { output, color, .. } => {
                 let mode = if *color {
                     t!("cmd.color_suffix")
@@ -233,10 +246,12 @@ impl Command {
                 };
                 t!("cmd.export_image", output = output, mode = mode).into_owned()
             }
-            Self::ExportResult { output, format } => {
-                t!("cmd.export_result", output = output, format = format.label())
-                    .into_owned()
-            }
+            Self::ExportResult { output, format } => t!(
+                "cmd.export_result",
+                output = output,
+                format = format.label()
+            )
+            .into_owned(),
         }
     }
 
@@ -262,7 +277,9 @@ impl Command {
     /// このコマンドが属するカテゴリ（処理順を決める）。
     pub fn category(&self) -> CommandCategory {
         match self {
-            Self::InsertImage { .. } | Self::SetScale { .. } => CommandCategory::Input,
+            Self::InsertImage { .. } | Self::SetScale { .. } | Self::Stitch { .. } => {
+                CommandCategory::Input
+            }
             Self::Rotate { .. } | Self::Levels { .. } | Self::Filter { .. } => {
                 CommandCategory::Preprocess
             }
@@ -293,6 +310,9 @@ impl Command {
                 Ok(require_input(input)?.map_image(|img| img.apply_levels(*in_min, *in_max)))
             }
             Self::Filter { filter } => Ok(require_input(input)?.map_image(|img| filter.apply(img))),
+            Self::Stitch { data } => {
+                crate::stitch::compose_command(data, require_input(input)?, cache)
+            }
             // 測長・画像出力・結果出力は画像を変えない素通しコマンド。
             // 測長の計算結果は Document の段に保持され、初めて参照された
             // ときに一度だけ計算される。
@@ -369,7 +389,9 @@ impl CommandItem {
 /// - 未知の列挙値（`Command.type`、`MeasureTool.kind`、`Filter.kind`、
 ///   `FitMode`、`FitSign`、`LengthUnit` など）と、フィールドの改名・型変更は
 ///   `unknown variant` / `invalid type` となりファイル全体が開けなくなる。
-///   列挙値の追加は一方向の非互換になる点に注意する。
+///   列挙値の追加は一方向の非互換になる点に注意する。画像連結コマンド
+///   （`Stitch`）も後から追加したバリアントなので、これを含むファイルは
+///   旧バージョンでは開けない（新バージョンは旧ファイルを開ける）。
 /// - 値の範囲（フィッティング領域の幅・高さ）とグループ参照は、読み込み時に
 ///   UI の範囲・既存グループへ補正する（[`HistoryFile::sanitized`]）。
 ///   範囲外の値でもファイルは開けるが、保存し直すと補正後の値になる。
@@ -426,8 +448,10 @@ impl HistoryFile {
     /// 古い・手で編集されたファイルでも計算が壊れないようにするため。
     pub fn sanitized(mut self) -> Self {
         for item in &mut self.commands {
-            if let Command::Measure { data } = &mut item.command {
-                data.sanitize();
+            match &mut item.command {
+                Command::Measure { data } => data.sanitize(),
+                Command::Stitch { data } => data.sanitize(),
+                _ => {}
             }
         }
         self
@@ -485,6 +509,10 @@ mod tests {
             data: MeasureData::default(),
         };
         assert_eq!(measure.category(), CommandCategory::Analysis);
+        let stitch = Command::Stitch {
+            data: crate::stitch::StitchData::default(),
+        };
+        assert_eq!(stitch.category(), CommandCategory::Input);
         let export = Command::ExportImage {
             output: "a.png".into(),
             annotation_scale: 1.0,
@@ -560,6 +588,40 @@ mod tests {
             panic!("Measure に戻る");
         };
         assert_eq!(d, data);
+    }
+
+    /// 画像連結コマンドの JSON ラウンドトリップと、既定値の補完。
+    #[test]
+    fn stitch_command_round_trips() {
+        let data = crate::stitch::StitchData {
+            images: vec![crate::stitch::StitchImage {
+                path: "b.tif".into(),
+                offset: [-10, 20],
+                nm_per_px: Some(0.027),
+            }],
+            blend: crate::stitch::BlendMode::CenterWeighted,
+            max_output_pixels: 200_000_000,
+            snap_kind: crate::stitch::SnapKind::Periodic,
+        };
+        let cmd = Command::Stitch { data };
+        let json = serde_json::to_string(&cmd).unwrap();
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cmd);
+
+        let missing: Command = serde_json::from_str(
+            r#"{"type":"Stitch","data":{"images":[{"path":"b.tif","offset":[1,2]}]}}"#,
+        )
+        .unwrap();
+        let Command::Stitch { data } = missing else {
+            panic!("Stitch に戻る");
+        };
+        assert_eq!(data.blend, crate::stitch::BlendMode::LoadOrder);
+        assert_eq!(
+            data.max_output_pixels,
+            crate::stitch::DEFAULT_MAX_OUTPUT_PIXELS
+        );
+        assert_eq!(data.snap_kind, crate::stitch::SnapKind::Structure);
+        assert_eq!(data.images[0].nm_per_px, None);
     }
 
     /// 画像出力コマンドの JSON ラウンドトリップ。annotation_scale / color が
