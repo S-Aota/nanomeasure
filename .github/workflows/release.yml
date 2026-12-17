@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+
+          # Tag (v1.2.3) and Cargo.toml version must match.
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq "nanomeasure" } | Select-Object -First 1).version
+          if ($tag -ne "v$version") {
+            throw "Tag '$tag' does not match Cargo.toml version '$version'. Tag must be 'v$version'."
+          }
+
+          $archive = "nanomeasure-$tag-windows-x64.zip"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/nanomeasure.exe" dist/
+          Copy-Item LICENSE dist/
+          Compress-Archive -Path "dist/*" -DestinationPath $archive -Force
+
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Set-Content -Path checksums.txt -Encoding ascii
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            nanomeasure-*.zip
+            checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            nanomeasure-*.zip
+            checksums.txt
+          generate_release_notes: true
