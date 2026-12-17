@@ -208,7 +208,7 @@ pub struct MeasurePreferences {
     /// スナップの既定は on。キーを欠く古い/手編集のデータも on で読む。
     #[serde(default = "default_snap")]
     pub snap: bool,
-    /// 複製（直線複製・Ctrl+ドラッグ）した測長の入れ先グループ。
+    /// 複製（Array・Ctrl+クリック）した測長の入れ先グループ。
     /// 既定は「そのまま」（複製元のグループ）。
     #[serde(default = "default_duplicate_mode")]
     pub duplicate: GroupMode,
@@ -298,6 +298,14 @@ impl MeasureTool {
             | Self::Boundary { group, .. }
             | Self::Angle { group, .. } => Some(*group),
             Self::Offset { .. } => None,
+        }
+    }
+
+    /// 結果リストに出る測定の種類（二点間測長 / 角度）。補助線は二点間測長扱い。
+    pub fn display_kind(&self) -> ToolKind {
+        match self {
+            Self::Angle { .. } => ToolKind::Angle,
+            _ => ToolKind::Distance,
         }
     }
 
@@ -467,18 +475,24 @@ impl MeasureData {
 
     /// 複製した測長の入れ先グループ。「そのまま」なら複製元のグループ、
     /// 「グループを追加」なら測長ごとに新しいグループ（結果リストの
-    /// アクティブグループのラジオ選択は変えない）。
+    /// アクティブグループのラジオ選択は変えない）。新しいグループの種類は
+    /// 複製元のグループと同じにする（1 グループ 1 種類の規則を守る）。
     pub fn group_for_duplicate(&mut self, source_group: u64) -> u64 {
         match self.prefs.duplicate {
             GroupMode::Keep => source_group,
             GroupMode::NewGroup => {
                 let id = self.next_group_id();
                 let name = next_group_name(&self.groups);
+                let kind = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == source_group)
+                    .map(|g| g.kind())
+                    .unwrap_or(ToolKind::Distance);
                 self.groups.push(MeasureGroup {
                     id,
                     name,
-                    // 複製は二点間測長のみが対象。
-                    kind: Some(ToolKind::Distance),
+                    kind: Some(kind),
                 });
                 id
             }
@@ -590,13 +604,19 @@ impl MeasureData {
             }
         }
         // 表示番号: 結果リストと同じ並び（グループ順 → グループ内のツール順）で
-        // #1 から通しに振る（グループごとに振り直さない）。対象は二点間測長と角度。
+        // 種類ごとに #1 から通しに振る（二点間測長と角度で番号を共用しない）。
+        // 対象は二点間測長と角度。
         let mut numbers = HashMap::new();
-        let mut n = 0usize;
+        let mut next = HashMap::new();
         for g in &self.groups {
             for id in self.group_tools(g.id) {
-                n += 1;
-                numbers.insert(id, n);
+                let kind = self
+                    .tool_by_id(id)
+                    .map(|t| t.display_kind())
+                    .unwrap_or(ToolKind::Distance);
+                let n = next.entry(kind).or_insert(0usize);
+                *n += 1;
+                numbers.insert(id, *n);
             }
         }
         ComputedMeasure { tools, numbers }
@@ -773,7 +793,7 @@ fn fit_endpoint(
 /// ツールの種類（計算結果側。描画の色・形の切り替えに使う）。
 /// グループの測定種類としても共用する（グループに入るのは
 /// Distance / Angle のみ）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
     Distance,
@@ -808,7 +828,8 @@ pub struct ComputedTool {
 pub struct ComputedMeasure {
     pub tools: Vec<ComputedTool>,
     /// 表示番号（結果リスト・画像ラベル共通）。二点間測長と角度にのみ
-    /// グループ順の通し番号が入る。補助線には番号が無い。
+    /// グループ順の通し番号が入る（種類ごとに別々に #1 から）。補助線には
+    /// 番号が無い。
     pub numbers: HashMap<u64, usize>,
 }
 
@@ -1155,6 +1176,64 @@ mod tests {
         assert_eq!(c.number(3), Some(3), "グループをまたいで通し番号");
     }
 
+    /// 番号は二点間測長と角度で別々に振ること（同じ番号を共用しない）。
+    #[test]
+    fn compute_numbers_are_per_kind() {
+        let fit = FitSettings::default();
+        let mut data = MeasureData::default();
+        let gd1 = data.group_for_new_measurement(ToolKind::Distance);
+        data.tools.push(MeasureTool::Distance {
+            id: 1,
+            p1: Pt2::new(0.0, 0.0),
+            p2: Pt2::new(10.0, 0.0),
+            group: gd1,
+            fit1: fit,
+            fit2: fit,
+        });
+        let ga = data.group_for_new_measurement(ToolKind::Angle);
+        data.tools.push(MeasureTool::Angle {
+            id: 2,
+            p1: Pt2::new(10.0, 0.0),
+            p2: Pt2::new(0.0, 0.0),
+            p3: Pt2::new(0.0, 10.0),
+            group: ga,
+        });
+        let gd2 = data.group_for_new_measurement(ToolKind::Distance);
+        data.tools.push(MeasureTool::Distance {
+            id: 3,
+            p1: Pt2::new(0.0, 20.0),
+            p2: Pt2::new(10.0, 20.0),
+            group: gd2,
+            fit1: fit,
+            fit2: fit,
+        });
+        let c = data.compute(&Gray16::black(100, 100), None);
+        assert_eq!(c.number(1), Some(1), "測長の 1 個目は #1");
+        assert_eq!(
+            c.number(2),
+            Some(1),
+            "角度の 1 個目は #1（測長と共用しない）"
+        );
+        assert_eq!(
+            c.number(3),
+            Some(2),
+            "測長は角度グループをまたいで通し（#2）"
+        );
+    }
+
+    /// 「グループを追加」で複製した角度のグループは角度グループになること。
+    #[test]
+    fn duplicate_new_group_keeps_source_kind() {
+        let mut data = MeasureData::default();
+        let ga = data.group_for_new_measurement(ToolKind::Angle);
+        data.prefs.duplicate = GroupMode::NewGroup;
+        let gid = data.group_for_duplicate(ga);
+        assert_eq!(
+            data.groups.iter().find(|g| g.id == gid).unwrap().kind(),
+            ToolKind::Angle
+        );
+    }
+
     /// 旧形式のデータ（`output_path` 付き。廃止した `new_measure` も含む）でも
     /// 未知キーとして無視され読めること。
     #[test]
@@ -1406,7 +1485,7 @@ mod tests {
         assert!((t.angle_deg.unwrap() - 90.0).abs() < 1e-9);
         assert_eq!(t.p3, Some(pt(0.0, 10.0)));
         assert_eq!(t.length_px, None);
-        // 通し番号が距離と角度をまたいで振られること。
+        // 番号は種類ごとに振る（角度の 1 個目は #1）。
         assert_eq!(c.number(1), Some(1));
         // 代表座標は頂点。
         assert_eq!(t.anchor_point(), Some(pt(0.0, 0.0)));

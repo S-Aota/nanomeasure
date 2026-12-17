@@ -105,7 +105,7 @@ pub(crate) fn region_edge_colors(mode: FitMode, sign: FitSign) -> [Color32; 4] {
 }
 
 /// 作成中のツールの状態（未確定なので data.tools には入っていない）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum InProgress {
     /// 端点 1 を置いた後の二点間測長。p1_line はスナップ中の直線。
     Distance { p1: Pt2, p1_line: Option<SnapLine> },
@@ -113,15 +113,20 @@ enum InProgress {
     Boundary { p1: Pt2 },
     /// オフセット線: 選択した境界線と現在の距離（符号付き px）。
     OffsetPick { source: u64, distance: f64 },
-    /// 直線複製: 元ツール、ドラッグ開始位置・現在位置、複製数。
-    LinearDuplicate {
-        src: u64,
+    /// Array ツール: 複製元（クリックで 1 つ、または範囲ドラッグで選んだ
+    /// 測長）と、ドラッグ開始位置・現在位置、複製数。ドラッグ中は方向と
+    /// 距離のプレビューを描き、クリックで確定する。
+    Array {
+        srcs: Vec<u64>,
         start: Pt2,
         current: Pt2,
         count: usize,
     },
     /// 削除ツールの矩形ドラッグ中（この矩形内のツールを一括削除する）。
     DeleteRect { start: Pt2, current: Pt2 },
+    /// Array ツールの範囲ドラッグ中（この矩形内の測長を複製対象にする）。
+    /// 削除ツールの矩形ドラッグと同じ仕組み。
+    ArrayRect { start: Pt2, current: Pt2 },
     /// 角度測定: 1 点目を置いた状態。
     Angle { p1: Pt2 },
     /// 角度測定: 2 点目（共有頂点）まで置いた状態。
@@ -136,9 +141,11 @@ pub enum ToolButton {
     Angle,
     Boundary,
     Offset,
-    LinearDuplicate,
+    /// クリックで 1 つ（境界線も可）、ドラッグで範囲内の測長を選び、
+    /// 方向と距離を指定して等間隔に複製（配列）する。
+    Array,
     /// 四角形で測長をまとめて選択し、一括移動する。
-    RangeSelect,
+    Select,
     /// クリックで 1 つ、ドラッグで矩形内のツールをまとめて削除する。
     Delete,
 }
@@ -150,8 +157,8 @@ impl ToolButton {
             Self::Angle => t!("mm.tool.angle"),
             Self::Boundary => t!("mm.tool.boundary"),
             Self::Offset => t!("mm.tool.offset"),
-            Self::LinearDuplicate => t!("mm.tool.duplicate"),
-            Self::RangeSelect => t!("mm.tool.range_select"),
+            Self::Array => t!("mm.tool.array"),
+            Self::Select => t!("mm.tool.select"),
             Self::Delete => t!("mm.tool.delete"),
         }
     }
@@ -163,8 +170,8 @@ impl ToolButton {
             Self::Angle => "A",
             Self::Boundary => "B",
             Self::Offset => "O",
-            Self::LinearDuplicate => "L",
-            Self::RangeSelect => "R",
+            Self::Array => "L",
+            Self::Select => "S",
             Self::Delete => "X",
         }
     }
@@ -293,6 +300,11 @@ enum ResultAction {
         id: u64,
         delta: isize,
     },
+    /// 測定を別のグループの末尾へ移動する（同じ種類のグループのみ）。
+    MoveToolToGroup {
+        id: u64,
+        dst: u64,
+    },
     /// グループ内を代表座標（anchor_point）の x / y で昇順に並べ替える。
     SortGroup {
         gid: u64,
@@ -356,7 +368,7 @@ pub struct MeasureMode {
     rename_text: String,
     /// 作成中のツール（端点 1 だけ置かれたものや、選択中の元ツール）。
     in_progress: Option<InProgress>,
-    /// 直線複製のホイール入力の累積（20.0 たまるごとに複製数を 1 増減）。
+    /// Array / 範囲複製のホイール入力の累積（20.0 たまるごとに複製数を 1 増減）。
     scroll_accum: f32,
     /// 範囲選択で選ばれた測長と枠。
     range_selection: Option<RangeSelection>,
@@ -560,8 +572,8 @@ impl MeasureMode {
             (egui::Key::A, ToolButton::Angle),
             (egui::Key::B, ToolButton::Boundary),
             (egui::Key::O, ToolButton::Offset),
-            (egui::Key::L, ToolButton::LinearDuplicate),
-            (egui::Key::R, ToolButton::RangeSelect),
+            (egui::Key::L, ToolButton::Array),
+            (egui::Key::S, ToolButton::Select),
             (egui::Key::X, ToolButton::Delete),
         ];
         for (key, tool) in TOOL_KEYS {
@@ -896,7 +908,7 @@ impl MeasureMode {
         );
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            self.tool_button(ui, ToolButton::LinearDuplicate);
+            self.tool_button(ui, ToolButton::Array);
         });
         ui.label(
             egui::RichText::new(t!("mm.section_select").as_ref())
@@ -905,7 +917,7 @@ impl MeasureMode {
         );
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            self.tool_button(ui, ToolButton::RangeSelect);
+            self.tool_button(ui, ToolButton::Select);
             self.tool_button(ui, ToolButton::Delete);
         });
         ui.add_space(4.0);
@@ -953,10 +965,10 @@ impl MeasureMode {
                 ui.weak(t!("mm.hint_offset").as_ref());
                 self.offset_fine_tune_ui(ui, doc, digits);
             }
-            Some(ToolButton::LinearDuplicate) => {
+            Some(ToolButton::Array) => {
                 ui.weak(t!("mm.hint_duplicate").as_ref());
             }
-            Some(ToolButton::RangeSelect) => {
+            Some(ToolButton::Select) => {
                 ui.weak(t!("mm.hint_range").as_ref());
             }
             Some(ToolButton::Delete) => {
@@ -1032,13 +1044,24 @@ impl MeasureMode {
     }
 
     fn results_ui(&mut self, ui: &mut Ui, doc: &mut Document, digits: u8) {
-        ui.strong(t!("mm.results").as_ref());
         let (img, scale) = match doc.input_to(self.index) {
             Some(frame) => (frame.image.clone(), frame.scale),
             None => return,
         };
         let computed = self.computed_or_drag(&img, scale);
         let mut actions = Vec::new();
+
+        // 見出しの隣に、全グループの統計をコピーするボタンを置く。
+        ui.horizontal(|ui| {
+            ui.strong(t!("mm.results").as_ref());
+            if ui
+                .small_button(t!("mm.copy_stats").as_ref())
+                .on_hover_text(t!("mm.copy_stats_hover").as_ref())
+                .clicked()
+            {
+                actions.push(ResultAction::CopyStats);
+            }
+        });
 
         // 特殊行 "new group"。チェックされていたら新測定でグループ生成。
         // ダブルクリックでは空のグループを作り、その名前の編集を始める。
@@ -1109,10 +1132,6 @@ impl MeasureMode {
                     }
                     // 右クリックメニュー: クリップボードへのコピー。
                     resp.context_menu(|ui| {
-                        if ui.button(t!("mm.copy_stats").as_ref()).clicked() {
-                            ui.close();
-                            actions.push(ResultAction::CopyStats);
-                        }
                         let has_data = !self.data.group_tools(gid).is_empty();
                         if ui
                             .add_enabled(has_data, egui::Button::new(t!("mm.copy_data").as_ref()))
@@ -1185,7 +1204,7 @@ impl MeasureMode {
             });
 
             // グループ内の測定結果（インデント + 自動採番）。番号は
-            // グループごとに振り直さず、全体で通しに振る
+            // グループごとに振り直さず、種類ごとに全体で通しに振る
             // （画像ラベルと同じ computed.numbers を使う）。
             let ids = self.data.group_tools(gid);
             for (n, tid) in ids.iter().enumerate() {
@@ -1240,6 +1259,42 @@ impl MeasureMode {
                             delta: 1,
                         });
                     }
+                    // 同じ種類の別グループへ移動するメニュー（右向き矢印）。
+                    // 移動先が無いときは無効化し、理由をホバーで示す。
+                    let kind = computed
+                        .by_id(*tid)
+                        .map(|t| t.kind)
+                        .unwrap_or(ToolKind::Distance);
+                    let targets: Vec<(u64, String)> = self
+                        .data
+                        .groups
+                        .iter()
+                        .filter(|o| o.id != gid && o.kind() == kind)
+                        .map(|o| {
+                            let name = if o.name.is_empty() {
+                                t!("mm.unnamed").into_owned()
+                            } else {
+                                o.name.clone()
+                            };
+                            (o.id, name)
+                        })
+                        .collect();
+                    ui.add_enabled_ui(!targets.is_empty(), |ui| {
+                        ui.menu_button("→", |ui| {
+                            for (dst, name) in &targets {
+                                if ui.button(name).clicked() {
+                                    ui.close();
+                                    actions.push(ResultAction::MoveToolToGroup {
+                                        id: *tid,
+                                        dst: *dst,
+                                    });
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(t!("mm.move_to_group_hover").as_ref())
+                        .on_disabled_hover_text(t!("mm.move_to_group_none_hover").as_ref());
+                    });
                 });
             }
         }
@@ -1343,6 +1398,9 @@ impl MeasureMode {
                 ResultAction::MoveTool { gid, id, delta } => {
                     self.mutate(doc, |data| move_tool_in_group(data, gid, id, delta));
                 }
+                ResultAction::MoveToolToGroup { id, dst } => {
+                    self.mutate(doc, |data| move_tool_to_group(data, id, dst));
+                }
                 ResultAction::SortGroup { gid, key } => {
                     self.mutate(doc, |data| sort_group(data, &computed, gid, key));
                 }
@@ -1383,6 +1441,44 @@ fn move_tool_in_group(data: &mut MeasureData, gid: u64, id: u64, delta: isize) {
         }
         j += step;
     }
+}
+
+/// 測定ツールを別のグループの末尾（そのグループの最後の測定の直後）へ移す。
+/// 移動先は同じ種類のグループのみ受け付ける（UI 側でも同種だけを候補に
+/// 出すが、データ層でも 1 グループ 1 種類の規則を守る）。番号は表示時に
+/// 種類ごとに振り直される。
+fn move_tool_to_group(data: &mut MeasureData, id: u64, dst: u64) {
+    if !data.has_group(dst) {
+        return;
+    }
+    let Some(kind) = data.groups.iter().find(|g| g.id == dst).map(|g| g.kind()) else {
+        return;
+    };
+    let Some(i) = data
+        .tools
+        .iter()
+        .position(|t| t.id() == id && t.is_measurement())
+    else {
+        return;
+    };
+    if data.tools[i].display_kind() != kind || data.tools[i].group() == Some(dst) {
+        return;
+    }
+    // 移動先グループの最後の測定の直後へ挿入する。無ければ末尾。
+    let insert_at = data
+        .tools
+        .iter()
+        .rposition(|t| t.is_measurement() && t.group() == Some(dst))
+        .map(|j| j + 1)
+        .unwrap_or(data.tools.len());
+    let mut tool = data.tools.remove(i);
+    let at = if i < insert_at {
+        insert_at - 1
+    } else {
+        insert_at
+    };
+    tool.set_group(dst);
+    data.tools.insert(at, tool);
 }
 
 /// グループ内の測定ツールを代表座標の x / y で昇順に並べ替える。
@@ -2211,20 +2307,23 @@ impl MeasureMode {
                     );
                 }
             }
-            InProgress::LinearDuplicate {
-                src,
+            InProgress::Array {
+                ref srcs,
                 start,
                 current,
                 count,
             } => {
                 // ドラッグ距離を複製数で分割した位置にコピーをプレビュー表示する。
-                if let Some(t) = computed.by_id(src) {
-                    let delta = current - start;
-                    for k in 1..=count {
-                        let off = delta * (k as f64 / count as f64);
+                let delta = current - start;
+                let color = COLOR_IN_PROGRESS.gamma_multiply(0.6);
+                for k in 1..=count {
+                    let off = delta * (k as f64 / count as f64);
+                    for id in srcs {
+                        let Some(t) = computed.by_id(*id) else {
+                            continue;
+                        };
                         let a = to_screen(info, t.p1 + off);
                         let b = to_screen(info, t.p2 + off);
-                        let color = COLOR_IN_PROGRESS.gamma_multiply(0.6);
                         match t.kind {
                             ToolKind::Distance => {
                                 draw_line_and_arrows(painter, a, b, color);
@@ -2252,6 +2351,33 @@ impl MeasureMode {
                         FontId::proportional(14.0),
                         COLOR_IN_PROGRESS,
                     );
+                }
+            }
+            InProgress::ArrayRect { start, current } => {
+                // 範囲ドラッグ中: 範囲内の測長を橙でハイライトし、選択枠を
+                // 破線で描く（Select ツールの範囲選択と同じ見た目）。
+                let ids = self.distance_ids_in(start, current);
+                for id in &ids {
+                    if let Some(t) = computed.by_id(*id) {
+                        let stroke = Stroke::new(4.0, COLOR_IN_PROGRESS.gamma_multiply(0.65));
+                        painter.line_segment(
+                            [to_screen(info, t.p1), to_screen(info, t.p2)],
+                            stroke,
+                        );
+                        if let Some(p3) = t.p3 {
+                            painter.line_segment([to_screen(info, t.p2), to_screen(info, p3)], stroke);
+                        }
+                    }
+                }
+                let rect = Rect::from_two_pos(to_screen(info, start), to_screen(info, current));
+                let stroke = Stroke::new(1.5, COLOR_RANGE_FRAME);
+                for (a, b) in [
+                    (rect.left_top(), rect.right_top()),
+                    (rect.right_top(), rect.right_bottom()),
+                    (rect.right_bottom(), rect.left_bottom()),
+                    (rect.left_bottom(), rect.left_top()),
+                ] {
+                    painter.add(egui::Shape::dashed_line(&[a, b], stroke, 6.0, 4.0));
                 }
             }
             InProgress::DeleteRect { start, current } => {
@@ -2349,7 +2475,7 @@ impl MeasureMode {
                     }
                 }
             }
-            // 複製数の表示（直線複製と同じくカーソル付近）。
+            // 複製数の表示（Array と同じくカーソル付近）。
             if let Some(c) = painter
                 .ctx()
                 .input(|i| i.pointer.hover_pos())
@@ -2537,7 +2663,7 @@ impl MeasureMode {
         }
 
         // ---- 範囲選択の枠: 内側で移動、辺・角でリサイズのカーソル ----
-        if self.tool == Some(ToolButton::RangeSelect)
+        if self.tool == Some(ToolButton::Select)
             && self.range_state.is_none()
             && let Some(sel) = &self.range_selection
         {
@@ -2569,18 +2695,36 @@ impl MeasureMode {
             }
         }
 
+        // Array は複製対象（1 つまたは範囲選択）が決まっているときは、対象を
+        // すべてホバーで示す（クリックで確定・ドラッグで方向と距離の指定が
+        // できる状態）。範囲ドラッグ中と対象未選択のときは通常のホバー。
+        if self.tool == Some(ToolButton::Array)
+            && let Some(InProgress::Array { srcs, .. }) = &self.in_progress
+        {
+            for id in srcs {
+                if let Some(t) = computed.by_id(*id) {
+                    painter.line_segment(
+                        [to_screen(info, t.p1), to_screen(info, t.p2)],
+                        Stroke::new(4.0, COLOR_IN_PROGRESS.gamma_multiply(0.45)),
+                    );
+                }
+            }
+            set_cursor(CursorIcon::Grab);
+            return;
+        }
+
         // ---- ホバーで選択可能な対象（選択モード・オフセット線の元選択・
-        //      直線複製の元選択）----
+        //      Array の元選択）----
         let picking = match self.tool {
             None => true,
-            Some(ToolButton::Offset | ToolButton::LinearDuplicate | ToolButton::Delete) => {
+            Some(ToolButton::Offset | ToolButton::Delete | ToolButton::Array) => {
                 self.in_progress.is_none()
             }
             Some(
                 ToolButton::Distance
                 | ToolButton::Boundary
                 | ToolButton::Angle
-                | ToolButton::RangeSelect,
+                | ToolButton::Select,
             ) => false,
         };
         if !picking {
@@ -2654,16 +2798,15 @@ impl MeasureMode {
             doc.view.pan_by(resp.drag_delta());
         }
 
-        // 直線複製・範囲複製中はホイールを複製数の調整だけに使い、ズームは
+        // Array・範囲複製中はホイールを複製数の調整だけに使い、ズームは
         // 止める。smooth_scroll_delta は 1 ノッチが複数フレームに分散する
         // ため、累積して 20.0 たまるごとに 1 ずつ増減させる（速すぎないように）。
         const SCROLL_STEP: f32 = 20.0;
-        let linear_duplicate_active =
-            matches!(self.in_progress, Some(InProgress::LinearDuplicate { .. }));
+        let array_duplicate_active = matches!(self.in_progress, Some(InProgress::Array { .. }));
         let range_duplicate_active =
             matches!(self.range_state, Some(RangeState::Duplicating { .. }));
-        if linear_duplicate_active {
-            if let Some(InProgress::LinearDuplicate { count, .. }) = &mut self.in_progress {
+        if array_duplicate_active {
+            if let Some(InProgress::Array { count, .. }) = &mut self.in_progress {
                 let scroll = resp.ctx.input(|i| i.smooth_scroll_delta.y);
                 self.scroll_accum += scroll;
                 while self.scroll_accum >= SCROLL_STEP {
@@ -2748,7 +2891,7 @@ impl MeasureMode {
         }
 
         // 範囲選択ツール: 枠の作成・一括移動・リサイズ。
-        if self.tool == Some(ToolButton::RangeSelect) {
+        if self.tool == Some(ToolButton::Select) {
             // 当たり判定は「押した位置」で行う（drag_started の時点では
             // ポインタがドラッグしきい値ぶん動いており、角のハンドルから
             // 外れて新規作成と誤判定されるため）。
@@ -2762,9 +2905,17 @@ impl MeasureMode {
             self.handle_delete_input(doc, &resp, cursor, press, &img);
         }
 
-        // 直線複製: カーソル追従（4 方向固定を適用。Shift で一時反転）。
-        if let Some(InProgress::LinearDuplicate { start, current, .. }) = &mut self.in_progress
-            && let Some(cursor) = cursor
+        // Array ツール: ドラッグで範囲内の測長を複製対象にする（削除ツールの
+        // 矩形ドラッグと同じ仕組み）。複製の確定はクリック（on_click 側）。
+        if self.tool == Some(ToolButton::Array) {
+            let press = resp.interact_pointer_pos().and_then(|p| to_image(info, p));
+            self.handle_array_input(&resp, cursor, press);
+        }
+
+        // Array: 複製中はカーソル追従（4 方向固定を適用。Shift で一時反転）。
+        // 範囲ドラッグ中（ArrayRect）は対象外（矩形をカーソルに合わせる）。
+        if let (Some(InProgress::Array { start, current, .. }), Some(cursor)) =
+            (&mut self.in_progress, cursor)
         {
             let start = *start;
             let shift = ui.input(|i| i.modifiers.shift);
@@ -3051,7 +3202,7 @@ impl MeasureMode {
                 }
                 Some(RangeState::Duplicating { start, count, orig, .. }) => {
                     // データは動かさず、プレビュー位置だけ更新する
-                    // （直線複製と同じく 4 方向固定を適用）。
+                    // （Array と同じく 4 方向固定を適用）。
                     let shift = resp.ctx.input(|i| i.modifiers.shift);
                     let current = self.resolve_angle(start, cursor, false, shift);
                     self.range_state = Some(RangeState::Duplicating {
@@ -3134,7 +3285,7 @@ impl MeasureMode {
                 // 開始位置とほぼ同じ位置のクリックは無視して複製状態を
                 // 維持する（画面 3 px 未満の移動では複製しない）。
                 if (offset * zoom as f64).length() >= RANGE_DUP_MIN_PX {
-                    // 直線複製と同じく 4 方向固定を適用した位置へ複製する
+                    // Array と同じく 4 方向固定を適用した位置へ複製する
                     // （Shift で一時反転）。
                     let shift = resp.ctx.input(|i| i.modifiers.shift);
                     let current = self.resolve_angle(start, press, false, shift);
@@ -3165,6 +3316,123 @@ impl MeasureMode {
                 self.range_state = None;
             }
         }
+    }
+
+    /// Array ツールの範囲ドラッグ（削除ツールの矩形ドラッグと同じ仕組み）。
+    /// ドラッグ中は枠と対象の測長をハイライトし、離した位置で範囲内の測長
+    /// （二点間測長は中点、角度は頂点）を複製対象にする。空なら状態を解除。
+    fn handle_array_input(
+        &mut self,
+        resp: &egui::Response,
+        cursor: Option<Pt2>,
+        press: Option<Pt2>,
+    ) {
+        if resp.drag_started()
+            && let Some(press) = press
+        {
+            self.in_progress = Some(InProgress::ArrayRect {
+                start: press,
+                current: press,
+            });
+        }
+        if resp.dragged()
+            && let Some(cursor) = cursor
+            && let Some(InProgress::ArrayRect { current, .. }) = &mut self.in_progress
+        {
+            *current = cursor;
+        }
+        if resp.drag_stopped() {
+            let Some(InProgress::ArrayRect { start, current }) = self.in_progress.take() else {
+                return;
+            };
+            // 範囲内の測長を複製対象にする（Select ツールの範囲選択と同じ
+            // 基準）。空なら状態を解除する。
+            let ids = self.distance_ids_in(start, current);
+            if !ids.is_empty() {
+                self.scroll_accum = 0.0;
+                self.in_progress = Some(InProgress::Array {
+                    srcs: ids,
+                    start,
+                    current: start,
+                    count: 1,
+                });
+            }
+        }
+    }
+
+    /// Array の複製を確定する。複製元（二点間測長・角度・境界線）の
+    /// コピーを、それぞれ `offset` を `count` で分割した位置へ配置する。
+    fn commit_array_duplicate(
+        &mut self,
+        doc: &mut Document,
+        srcs: &[u64],
+        offset: Pt2,
+        count: usize,
+    ) {
+        let sources: Vec<MeasureTool> = srcs
+            .iter()
+            .filter_map(|id| self.data.tool_by_id(*id).cloned())
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        self.mutate(doc, |data| {
+            for src in sources {
+                for k in 1..=count {
+                    let off = offset * (k as f64 / count as f64);
+                    let id = data.next_id();
+                    match src {
+                        MeasureTool::Distance {
+                            p1,
+                            p2,
+                            group,
+                            fit1,
+                            fit2,
+                            ..
+                        } => {
+                            // 複製設定に従い、複製元と同じグループか
+                            // 複製ごとの新しいグループへ入れる。
+                            let group = data.group_for_duplicate(group);
+                            data.tools.push(MeasureTool::Distance {
+                                id,
+                                p1: p1 + off,
+                                p2: p2 + off,
+                                group,
+                                fit1,
+                                fit2,
+                            });
+                        }
+                        MeasureTool::Angle {
+                            p1, p2, p3, group, ..
+                        } => {
+                            let group = data.group_for_duplicate(group);
+                            data.tools.push(MeasureTool::Angle {
+                                id,
+                                p1: p1 + off,
+                                p2: p2 + off,
+                                p3: p3 + off,
+                                group,
+                            });
+                        }
+                        // 境界線はクリック選択のときだけ対象になる補助線。
+                        // 結果リストに出ないのでグループは元のまま。
+                        MeasureTool::Boundary {
+                            p1, p2, group, fit, ..
+                        } => {
+                            data.tools.push(MeasureTool::Boundary {
+                                id,
+                                p1: p1 + off,
+                                p2: p2 + off,
+                                group,
+                                fit,
+                            });
+                        }
+                        MeasureTool::Offset { .. } => {}
+                    }
+                }
+            }
+        });
+        self.drag_fitted = None;
     }
 
     /// 範囲選択の複製を確定する。`offset` を `count` で分割した位置へ、
@@ -3515,9 +3783,9 @@ impl MeasureMode {
                 }
                 _ => self.in_progress = None,
             },
-            Some(ToolButton::LinearDuplicate) => match self.in_progress.take() {
+            Some(ToolButton::Array) => match self.in_progress.take() {
                 None => {
-                    // 複製元の測長・角度・境界線を選ぶ。
+                    // 複製元の測長・角度・境界線を 1 つ選ぶ。
                     if let Some(t) = nearest_tool(&computed, pos, pick_threshold, |t| {
                         matches!(
                             t.kind,
@@ -3526,113 +3794,37 @@ impl MeasureMode {
                     }) {
                         self.selected = Some(t.id);
                         self.scroll_accum = 0.0;
-                        self.in_progress = Some(InProgress::LinearDuplicate {
-                            src: t.id,
+                        self.in_progress = Some(InProgress::Array {
+                            srcs: vec![t.id],
                             start: pos,
                             current: pos,
                             count: 1,
                         });
                     }
                 }
-                Some(InProgress::LinearDuplicate {
-                    src, start, count, ..
+                Some(InProgress::Array {
+                    srcs, start, count, ..
                 }) => {
                     // クリックで確定。方向は 4 方向固定を適用した位置を使う
-                    // （Shift で一時反転）。
+                    // （Shift で一時反転）。複製元と同じ（複製先の）グループへ、
+                    // 距離を分割した位置へ配置する。フィッティング設定も
+                    // 複製元から引き継ぐ（適用時に再計算）。
                     let current = self.resolve_angle(start, pos, false, shift);
                     let delta = current - start;
                     if delta.length() >= 0.5 {
-                        // 複製元と同じグループに、距離を分割した位置へ配置する。
-                        // フィッティング設定も複製元から引き継ぐ（適用時に再計算）。
-                        let source = self.data.tool_by_id(src).cloned();
-                        let Some(source) = source else {
-                            self.selected = None;
-                            return;
-                        };
-                        // 角度は 3 点すべてを平行移動する。二点間測長・境界線は
-                        // p1/p2 のみ。
-                        let (base1, base2, base3, group, fit1, fit2, is_helper) = match source {
-                            MeasureTool::Distance {
-                                p1,
-                                p2,
-                                group,
-                                fit1,
-                                fit2,
-                                ..
-                            } => (p1, p2, None, group, fit1, fit2, false),
-                            MeasureTool::Boundary {
-                                p1, p2, group, fit, ..
-                            } => (p1, p2, None, group, fit, fit, true),
-                            MeasureTool::Angle { p1, p2, p3, group, .. } => (
-                                p1,
-                                p2,
-                                Some(p3),
-                                group,
-                                FitSettings::default(),
-                                FitSettings::default(),
-                                false,
-                            ),
-                            _ => {
-                                self.selected = None;
-                                return;
-                            }
-                        };
-                        self.mutate(doc, |data| {
-                            for k in 1..=count {
-                                let off = delta * (k as f64 / count as f64);
-                                let id = data.next_id();
-                                let p1 = base1 + off;
-                                let p2 = base2 + off;
-                                match base3 {
-                                    Some(p3) => {
-                                        // 角度は結果リストに出るので複製設定に従う。
-                                        let group = data.group_for_duplicate(group);
-                                        data.tools.push(MeasureTool::Angle {
-                                            id,
-                                            p1,
-                                            p2,
-                                            p3: p3 + off,
-                                            group,
-                                        });
-                                    }
-                                    None if is_helper => {
-                                        // 補助線は結果リストに出ないのでグループは元のまま。
-                                        data.tools.push(MeasureTool::Boundary {
-                                            id,
-                                            p1,
-                                            p2,
-                                            group,
-                                            fit: fit1,
-                                        });
-                                    }
-                                    None => {
-                                        // 複製設定に従い、複製元と同じグループか
-                                        // 複製ごとの新しいグループへ入れる。
-                                        let group = data.group_for_duplicate(group);
-                                        data.tools.push(MeasureTool::Distance {
-                                            id,
-                                            p1,
-                                            p2,
-                                            group,
-                                            fit1,
-                                            fit2,
-                                        });
-                                    }
-                                }
-                            }
-                        });
+                        self.commit_array_duplicate(doc, &srcs, delta, count);
                     }
                     self.selected = None;
                 }
-                // ツールボタン切替で in_progress はクリアされるので、
-                // 他の作成中状態が残ることはない（万一残っていても破棄）。
+                // 範囲ドラッグ中（ArrayRect）などの他の作成中状態は、この
+                // クリックでは破棄しない。
                 _ => {}
             },
             None => {
                 // 選択モードではクリック単独では何もしない（ドラッグ開始時に
                 // handle_overlay_input 側で直接選択して移動する）。
             }
-            Some(ToolButton::RangeSelect) => {
+            Some(ToolButton::Select) => {
                 // 選択の解除は handle_range_input のクリック判定が行う。
             }
             Some(ToolButton::Delete) => {
@@ -4178,6 +4370,102 @@ mod tests {
         let mut ids = mode.tools_in_rect(&computed, pt(-10.0, -10.0), pt(10.0, 10.0));
         ids.sort();
         assert_eq!(ids, vec![1, 2], "頂点が枠内なら角度も対象");
+    }
+
+    /// 測定のグループ間移動: 移動先グループの最後の測定の直後へ入り、
+    /// 移動先とは別種のグループには移らないこと。
+    #[test]
+    fn move_tool_to_group_appends_after_target_group() {
+        let mut data = MeasureData::default();
+        let g1 = data.group_for_new_measurement(ToolKind::Distance);
+        let ga = data.group_for_new_measurement(ToolKind::Angle);
+        let g2 = data.group_for_new_measurement(ToolKind::Distance);
+        for (id, g) in [(1, g1), (2, g1), (3, g2)] {
+            data.tools.push(MeasureTool::Distance {
+                id,
+                p1: pt(0.0, 0.0),
+                p2: pt(10.0, 0.0),
+                group: g,
+                fit1: crate::measure::FitSettings::default(),
+                fit2: crate::measure::FitSettings::default(),
+            });
+        }
+        data.tools.push(MeasureTool::Angle {
+            id: 4,
+            p1: pt(0.0, 10.0),
+            p2: pt(5.0, 10.0),
+            p3: pt(5.0, 20.0),
+            group: ga,
+        });
+        // 測長 1 を g2 の末尾（測長 3 の直後）へ。
+        move_tool_to_group(&mut data, 1, g2);
+        assert_eq!(data.group_tools(g1), vec![2]);
+        assert_eq!(data.group_tools(g2), vec![3, 1]);
+        let ids: Vec<u64> = data.tools.iter().map(|t| t.id()).collect();
+        assert_eq!(ids, vec![2, 3, 1, 4], "角度は動かず、g2 の直後に入る");
+        // 種類が違うグループには移らない。
+        move_tool_to_group(&mut data, 2, ga);
+        assert_eq!(data.group_tools(g1), vec![2]);
+        // 角度は同じ種類の角度グループが無いので移らない。
+        move_tool_to_group(&mut data, 4, g1);
+        assert_eq!(data.group_tools(ga), vec![4]);
+    }
+
+    /// Array の複製: 複製元（測長・角度・境界線）が複製数分だけ offset を
+    /// 分割した位置へ配置されること。
+    #[test]
+    fn array_duplicate_copies_sources() {
+        let mut data = MeasureData::default();
+        let g = data.group_for_new_measurement(ToolKind::Distance);
+        data.tools.push(MeasureTool::Distance {
+            id: 1,
+            p1: pt(0.0, 0.0),
+            p2: pt(10.0, 0.0),
+            group: g,
+            fit1: crate::measure::FitSettings::default(),
+            fit2: crate::measure::FitSettings::default(),
+        });
+        data.tools.push(MeasureTool::Angle {
+            id: 2,
+            p1: pt(0.0, 10.0),
+            p2: pt(5.0, 10.0),
+            p3: pt(5.0, 20.0),
+            group: g,
+        });
+        data.tools.push(MeasureTool::Boundary {
+            id: 3,
+            p1: pt(0.0, 30.0),
+            p2: pt(10.0, 30.0),
+            group: 0,
+            fit: crate::measure::FitSettings::default(),
+        });
+        let mut doc = Document::new("t");
+        doc.push_command(Command::Measure { data: data.clone() });
+        let mut mode = MeasureMode::default();
+        mode.index = 0;
+        mode.data = data;
+        mode.commit_array_duplicate(&mut doc, &[1, 2, 3], pt(20.0, 20.0), 2);
+        // 元 3 + 3 種 × 2 個 = 9。
+        assert_eq!(mode.data.tools.len(), 9);
+        let MeasureTool::Distance { id, p1, p2, .. } = mode.data.tools[4].clone() else {
+            panic!("5 番目は測長の 2 個目の複製");
+        };
+        assert_eq!(id, 5, "複製ごとに新しい ID");
+        assert_eq!((p1, p2), (pt(20.0, 20.0), pt(30.0, 20.0)));
+        let MeasureTool::Boundary { p1, p2, group, .. } = mode.data.tools[8].clone() else {
+            panic!("9 番目は境界線の 2 個目の複製");
+        };
+        assert_eq!((p1, p2), (pt(20.0, 50.0), pt(30.0, 50.0)));
+        assert_eq!(group, 0, "境界線は元のグループのまま");
+    }
+
+    /// ツール名とショートカット: Array は L、Select は S であること。
+    #[test]
+    fn tool_keys_for_array_and_select() {
+        assert_eq!(ToolButton::Array.key_hint(), "L");
+        assert_eq!(ToolButton::Select.key_hint(), "S");
+        assert_eq!(ToolButton::Array.label(), "Array");
+        assert_eq!(ToolButton::Select.label(), "Select");
     }
 
     /// Shift で 4 方向設定が一時的に反転すること（作成時の resolve_angle）。
